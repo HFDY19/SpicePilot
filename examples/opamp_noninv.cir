@@ -1,0 +1,23 @@
+* Non-Inverting Op-Amp Amplifier with 10MHz GBW Macro-Model (Baseline Gain ~ 6 dB / 2x)
+* Target example: Tune Rf/Rg using E24 resistors for 20 dB (10x) gain and verify -3dB bandwidth
+Vin in 0 AC 1
+
+* Feedback network: Gain = 1 + Rf / Rg
+Rf out fb 10k
+Rg fb 0 10k
+Rload out 0 10k
+
+* Behavioral single-pole Op-Amp subcircuit (Aol = 100k, GBW = 10MHz -> fp = 100Hz)
+Xop1 in fb out OPAMP_10M
+
+.subckt OPAMP_10M inp inn out
+Rin inp inn 10meg
+Egain n1 0 inp inn 1e5
+Rp n1 n2 1k
+Cp n2 0 1.5915u
+Ebuf n3 0 n2 0 1
+Rout n3 out 50
+.ends
+
+.ac dec 50 10 50meg
+.end

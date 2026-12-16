@@ -1,0 +1,23 @@
+* Second-Order Unity-Gain Sallen-Key Low-Pass Filter (Baseline fc ~ 1.6 kHz, underdamped Q)
+* Target example: Tune R1, R2, C1, C2 (E24) for 10 kHz Butterworth response (peaking < 0.3 dB)
+Vin in 0 AC 1
+
+R1 in n1 10k
+R2 n1 n2 10k
+C1 n1 out 22n
+C2 n2 0 4.7n
+Rload out 0 10k
+
+Xop1 n2 out out OPAMP_FAST
+
+.subckt OPAMP_FAST inp inn out
+Rin inp inn 10meg
+Egain n1 0 inp inn 1e5
+Rp n1 n2 1k
+Cp n2 0 318.3n
+Ebuf n3 0 n2 0 1
+Rout n3 out 20
+.ends
+
+.ac dec 60 10 1meg
+.end

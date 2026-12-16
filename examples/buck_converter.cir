@@ -1,0 +1,13 @@
+* 12V-to-5V Buck Converter LC Output Stage (100kHz PWM, 1A Load -> 5 Ohm)
+* Baseline has small L1/C1 causing large output ripple (~180mV+); tune L1, C1 for ripple < 30mV & overshoot < 10%
+* Switching node modeled as 100kHz PWM (D = 5/12 = 41.67%, period = 10u, pulse width = 4.167u)
+Vsw sw 0 PULSE(0 12 0 20n 20n 4.167u 10u)
+
+L1 sw n_l 22u
+Rdcr n_l out 40m
+C1 out n_esr 22u
+Resr n_esr 0 50m
+Rload out 0 5
+
+.tran 0.2u 3m uic
+.end

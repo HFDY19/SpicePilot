@@ -1,0 +1,7 @@
+* First-Order RC Low-Pass Filter (Baseline fc ~ 159 Hz; tune to target fc e.g. 1 kHz with E24 parts)
+Vin in 0 AC 1
+R1 in out 10k
+C1 out 0 100n
+Rload out 0 1meg
+.ac dec 50 1 1meg
+.end

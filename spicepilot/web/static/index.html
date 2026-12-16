@@ -1,0 +1,4721 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SpicePilot · AI 闭环 SPICE 电路仿真与调参工作台</title>
+  <style>
+    :root {
+      --bg-canvas: #080c15;
+      --bg-panel: #0f172a;
+      --bg-surface: #151f34;
+      --bg-elevated: #1b2842;
+      --bg-input: #0b1120;
+      --border-subtle: #1e293b;
+      --border-mid: #334155;
+      --border-focus: #38bdf8;
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --accent-cyan: #38bdf8;
+      --accent-cyan-dim: rgba(56, 189, 248, 0.14);
+      --accent-emerald: #34d399;
+      --accent-emerald-dim: rgba(52, 211, 153, 0.14);
+      --accent-violet: #a78bfa;
+      --accent-violet-dim: rgba(167, 139, 250, 0.14);
+      --accent-amber: #fbbf24;
+      --accent-amber-dim: rgba(251, 191, 36, 0.14);
+      --accent-rose: #fb7185;
+      --accent-rose-dim: rgba(251, 113, 133, 0.14);
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", sans-serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, "Courier New", monospace;
+      --shadow-card: 0 4px 20px rgba(0, 0, 0, 0.35);
+      --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.65);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      height: 100%;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Scrollbars */
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #26354d; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #3b5070; }
+
+    /* Top Header */
+    .topbar {
+      height: 56px;
+      background: linear-gradient(180deg, #111b30 0%, #0d1526 100%);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      position: sticky;
+      top: 0;
+      z-index: 40;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      user-select: none;
+    }
+
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+      display: grid;
+      place-items: center;
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.32);
+      flex-shrink: 0;
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.15;
+    }
+
+    .brand-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      color: #f8fafc;
+    }
+
+    .brand-name span {
+      color: var(--accent-cyan);
+    }
+
+    .brand-sub {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      letter-spacing: 0.2px;
+    }
+
+    .engine-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .status-dot.ok {
+      background: var(--accent-emerald);
+      box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+    }
+    .status-dot.warn {
+      background: var(--accent-amber);
+    }
+    .status-dot.err {
+      background: var(--accent-rose);
+      box-shadow: 0 0 8px rgba(251, 113, 133, 0.7);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: nowrap;
+    }
+
+    .provider-pills {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: 999px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .prov-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .prov-pill:hover {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .prov-pill.active {
+      background: var(--bg-elevated);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #f8fafc;
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.15);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 7px 13px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-mid);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-elevated);
+      border-color: #475569;
+    }
+
+    .btn:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #0284c7 0%, #2563eb 100%);
+      border-color: #38bdf8;
+      color: #ffffff;
+      box-shadow: 0 2px 12px rgba(2, 132, 199, 0.35);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: linear-gradient(135deg, #0ea5e9 0%, #3b82f6 100%);
+      border-color: #7dd3fc;
+    }
+
+    .btn-emerald {
+      background: linear-gradient(135deg, #059669 0%, #0d9488 100%);
+      border-color: #34d399;
+      color: #ffffff;
+      box-shadow: 0 2px 12px rgba(5, 150, 105, 0.3);
+    }
+    .btn-emerald:hover:not(:disabled) {
+      background: linear-gradient(135deg, #10b981 0%, #14b8a6 100%);
+    }
+
+    .btn-violet {
+      background: linear-gradient(135deg, #6d28d9 0%, #4f46e5 100%);
+      border-color: #a78bfa;
+      color: #ffffff;
+    }
+    .btn-violet:hover:not(:disabled) {
+      background: linear-gradient(135deg, #7c3aed 0%, #6366f1 100%);
+    }
+
+    .btn-amber {
+      background: linear-gradient(135deg, #d97706 0%, #ea580c 100%);
+      border-color: #fbbf24;
+      color: #ffffff;
+      box-shadow: 0 2px 12px rgba(217, 119, 6, 0.28);
+    }
+    .btn-amber:hover:not(:disabled) {
+      background: linear-gradient(135deg, #f59e0b 0%, #f97316 100%);
+      border-color: #fde68a;
+    }
+
+    .btn-danger {
+      background: rgba(225, 29, 72, 0.2);
+      border-color: var(--accent-rose);
+      color: #fecdd3;
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: rgba(225, 29, 72, 0.35);
+    }
+
+    .btn-sm {
+      padding: 4px 9px;
+      font-size: 11.5px;
+    }
+
+    /* Main Workspace Grid */
+    .workspace {
+      display: grid;
+      grid-template-columns: 440px minmax(0, 1fr);
+      height: calc(100vh - 56px);
+      overflow: hidden;
+    }
+
+    @media (max-width: 1080px) {
+      .workspace {
+        grid-template-columns: 1fr;
+        height: auto;
+        overflow: visible;
+      }
+    }
+
+    /* Left Panel */
+    .left-panel {
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 14px 16px;
+      overflow-y: auto;
+    }
+
+    .section-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .section-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .example-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .chip {
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-input);
+      color: var(--text-secondary);
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .chip .chip-tag {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--text-muted);
+      text-transform: uppercase;
+    }
+
+    .chip:hover {
+      border-color: var(--border-mid);
+      color: var(--text-primary);
+    }
+
+    .chip.active {
+      background: var(--accent-cyan-dim);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #e0f2fe;
+    }
+    .chip.active .chip-tag {
+      background: rgba(56, 189, 248, 0.25);
+      color: var(--accent-cyan);
+    }
+
+    /* Code Editor with Line Numbers */
+    .editor-shell {
+      display: flex;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      height: 215px;
+      transition: border-color 0.15s;
+    }
+
+    .editor-shell:focus-within {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.12);
+    }
+
+    .editor-gutter {
+      width: 36px;
+      background: #070b14;
+      border-right: 1px solid var(--border-subtle);
+      padding: 10px 6px 18px 4px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: #475569;
+      text-align: right;
+      user-select: none;
+      overflow: hidden;
+      flex-shrink: 0;
+      white-space: pre;
+    }
+
+    .netlist-textarea {
+      flex: 1;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      border: none;
+      outline: none;
+      resize: none;
+      padding: 10px 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      color: #e2e8f0;
+      white-space: pre;
+      overflow-x: auto;
+      overflow-y: auto;
+      word-wrap: normal;
+      overflow-wrap: normal;
+      tab-size: 2;
+      scrollbar-color: #2b3d59 #090f1d;
+      scrollbar-width: thin;
+    }
+    .netlist-textarea::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    .netlist-textarea::-webkit-scrollbar-track {
+      background: #090f1d;
+    }
+    .netlist-textarea::-webkit-scrollbar-thumb {
+      background: #2b3d59;
+      border-radius: 4px;
+      border: 1px solid #090f1d;
+    }
+    .netlist-textarea::-webkit-scrollbar-thumb:hover {
+      background: #3f5980;
+    }
+    .netlist-textarea::-webkit-scrollbar-corner {
+      background: #090f1d;
+    }
+
+    .sanitize-banner {
+      display: none;
+      background: rgba(52, 211, 153, 0.08);
+      border: 1px solid rgba(52, 211, 153, 0.3);
+      border-radius: var(--radius-sm);
+      padding: 7px 9px;
+      font-size: 11.5px;
+      color: #a7f3d0;
+      gap: 6px;
+      flex-direction: column;
+    }
+    .sanitize-banner.visible { display: flex; }
+    .sanitize-banner ul {
+      margin: 0 0 0 16px;
+      padding: 0;
+    }
+    .sanitize-banner li { margin: 1px 0; }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      font-family: var(--font-mono);
+    }
+    .badge-ok { background: var(--accent-emerald-dim); color: var(--accent-emerald); }
+    .badge-warn { background: var(--accent-amber-dim); color: var(--accent-amber); }
+    .badge-err { background: var(--accent-rose-dim); color: var(--accent-rose); }
+    .badge-cyan { background: var(--accent-cyan-dim); color: var(--accent-cyan); }
+    .badge-violet { background: var(--accent-violet-dim); color: var(--accent-violet); }
+    .badge-muted { background: rgba(148, 163, 184, 0.12); color: var(--text-secondary); }
+
+    /* Form Controls */
+    .goal-input, .field-input, .field-select {
+      width: 100%;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      padding: 7px 9px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+
+    .goal-input {
+      resize: vertical;
+      min-height: 66px;
+      line-height: 1.48;
+    }
+
+    .field-input:focus, .field-select:focus, .goal-input:focus {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.12);
+    }
+
+    .field-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .field-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .action-row {
+      display: grid;
+      grid-template-columns: 1fr 1.25fr;
+      gap: 8px;
+    }
+
+    .compare-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px dashed var(--border-subtle);
+      flex-wrap: wrap;
+    }
+
+    /* Deterministic Physics Engineering Tools Bar */
+    .physics-bar {
+      background: rgba(11, 17, 32, 0.72);
+      border: 1px solid rgba(251, 191, 36, 0.22);
+      border-radius: var(--radius-sm);
+      padding: 8px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .physics-bar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .physics-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .opt-quick-panel {
+      display: none;
+      flex-direction: column;
+      gap: 7px;
+      padding-top: 7px;
+      border-top: 1px dashed var(--border-subtle);
+    }
+    .opt-quick-panel.open { display: flex; }
+
+    .opt-result-bar {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: var(--radius-sm);
+      padding: 8px 9px;
+      font-size: 11.5px;
+    }
+    .opt-result-bar.visible { display: flex; }
+
+    .compare-checks {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .check-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+    .check-label input {
+      accent-color: var(--accent-cyan);
+      cursor: pointer;
+    }
+
+    /* Right Panel */
+    .right-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 14px 16px;
+      overflow-y: auto;
+      background: var(--bg-canvas);
+      min-width: 0;
+    }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    @media (max-width: 1280px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    .kpi-card {
+      background: linear-gradient(180deg, #131d33 0%, #0f172a 100%);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 3px;
+      background: var(--kpi-accent, var(--accent-cyan));
+      opacity: 0.75;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .kpi-value {
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 700;
+      color: #f8fafc;
+      letter-spacing: -0.3px;
+    }
+
+    .kpi-sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .delta-pill {
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--accent-cyan-dim);
+      color: var(--accent-cyan);
+    }
+
+    /* Chart Card */
+    .chart-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .chart-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .chart-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .chart-legend {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      flex-wrap: wrap;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .legend-line {
+      width: 16px;
+      height: 2.5px;
+      border-radius: 2px;
+      display: inline-block;
+    }
+    .legend-line.dashed {
+      background: repeating-linear-gradient(90deg, #94a3b8 0 4px, transparent 4px 7px);
+      height: 2px;
+    }
+
+    .chart-wrap {
+      position: relative;
+      width: 100%;
+      height: 310px;
+      background: #090f1d;
+      border: 1px solid #182338;
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+
+    #waveformCanvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: crosshair;
+    }
+
+    .chart-tooltip {
+      position: absolute;
+      pointer-events: none;
+      background: rgba(10, 16, 30, 0.94);
+      border: 1px solid var(--border-mid);
+      border-radius: 7px;
+      padding: 6px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #f1f5f9;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+      display: none;
+      z-index: 10;
+      white-space: nowrap;
+    }
+
+    .chart-empty {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      gap: 6px;
+      pointer-events: none;
+    }
+
+    /* Bottom Tabs Panel */
+    .tabs-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 270px;
+      overflow: hidden;
+    }
+
+    .tab-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-subtle);
+      background: #0c1324;
+      padding: 0 10px;
+      gap: 8px;
+    }
+
+    .tab-list {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .tab-list::-webkit-scrollbar { display: none; }
+
+    .tab-btn {
+      padding: 9px 10px;
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      transition: all 0.15s;
+    }
+
+    .tab-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .tab-btn.active {
+      color: var(--accent-cyan);
+      border-bottom-color: var(--accent-cyan);
+    }
+
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent-cyan);
+      animation: pulse 1.2s infinite;
+      display: none;
+    }
+    .pulse-dot.running { display: inline-block; }
+
+    @keyframes pulse {
+      0% { transform: scale(0.9); opacity: 1; }
+      50% { transform: scale(1.4); opacity: 0.4; }
+      100% { transform: scale(0.9); opacity: 1; }
+    }
+
+    .tab-pane {
+      display: none;
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px 14px;
+    }
+
+    .tab-pane.active {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Trace Timeline Cards */
+    .trace-empty {
+      margin: auto;
+      text-align: center;
+      color: var(--text-muted);
+      padding: 24px;
+    }
+
+    .trace-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      animation: fadeSlide 0.18s ease-out;
+    }
+
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .trace-card.kind-start { border-left: 3px solid var(--accent-cyan); }
+    .trace-card.kind-llm { border-left: 3px solid var(--accent-violet); }
+    .trace-card.kind-tool { border-left: 3px solid var(--accent-emerald); }
+    .trace-card.kind-done { border-left: 3px solid var(--accent-emerald); background: rgba(16, 185, 129, 0.08); }
+    .trace-card.kind-error { border-left: 3px solid var(--accent-rose); background: rgba(251, 113, 133, 0.08); }
+
+    .trace-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .trace-title {
+      font-weight: 600;
+      color: #e2e8f0;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .trace-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .reasoning-box {
+      background: rgba(167, 139, 250, 0.07);
+      border: 1px solid rgba(167, 139, 250, 0.22);
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 11.5px;
+      color: #cbd5e1;
+    }
+
+    .reasoning-box summary {
+      cursor: pointer;
+      color: var(--accent-violet);
+      font-weight: 500;
+      user-select: none;
+    }
+
+    .reasoning-box pre {
+      margin-top: 6px;
+      white-space: pre-wrap;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      max-height: 180px;
+      overflow-y: auto;
+    }
+
+    .diff-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .diff-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .diff-pill .comp-name { color: var(--accent-cyan); font-weight: 600; }
+    .diff-pill .old-val { color: var(--text-muted); text-decoration: line-through; }
+    .diff-pill .new-val { color: var(--accent-emerald); font-weight: 600; }
+
+    .metrics-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .metric-chip {
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #e2e8f0;
+    }
+    .metric-chip span { color: var(--text-muted); margin-right: 4px; }
+
+    /* Report Markdown Styling */
+    .report-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-subtle);
+      flex-wrap: wrap;
+    }
+
+    .markdown-body {
+      color: #dce4f0;
+      font-size: 13px;
+      line-height: 1.65;
+    }
+    .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 {
+      color: #f8fafc;
+      margin: 14px 0 7px;
+      font-weight: 650;
+    }
+    .markdown-body h1 { font-size: 17px; border-bottom: 1px solid var(--border-subtle); padding-bottom: 5px; }
+    .markdown-body h2 { font-size: 15px; color: var(--accent-cyan); }
+    .markdown-body h3 { font-size: 13.5px; }
+    .markdown-body p { margin: 6px 0; }
+    .markdown-body ul, .markdown-body ol { margin: 6px 0 6px 20px; }
+    .markdown-body li { margin: 3px 0; }
+    .markdown-body code {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: #7dd3fc;
+    }
+    .markdown-body pre {
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: 7px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      margin: 8px 0;
+    }
+    .markdown-body pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: #e2e8f0;
+    }
+    .markdown-body table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0;
+      font-size: 12px;
+    }
+    .markdown-body th, .markdown-body td {
+      border: 1px solid var(--border-subtle);
+      padding: 6px 9px;
+      text-align: left;
+    }
+    .markdown-body th {
+      background: var(--bg-surface);
+      color: #f8fafc;
+      font-weight: 600;
+    }
+    .markdown-body blockquote {
+      border-left: 3px solid var(--accent-cyan);
+      padding-left: 10px;
+      color: var(--text-secondary);
+      margin: 8px 0;
+    }
+    .markdown-body hr {
+      border: none;
+      border-top: 1px solid var(--border-subtle);
+      margin: 12px 0;
+    }
+
+    /* Comparison Table */
+    .compare-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .compare-table th, .compare-table td {
+      border: 1px solid var(--border-subtle);
+      padding: 8px 10px;
+      text-align: left;
+      vertical-align: middle;
+    }
+    .compare-table th {
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-weight: 600;
+      font-size: 11.5px;
+    }
+    .compare-table tr:hover td {
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    /* Engineering Inline Toolbars & Analysis Cards (MC / Sweep / BOM) */
+    .eng-controls {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 8px 10px;
+    }
+
+    .eng-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .eng-field label {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .eng-input, .eng-select {
+      background: var(--bg-input);
+      border: 1px solid var(--border-subtle);
+      border-radius: 5px;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 4px 7px;
+      outline: none;
+    }
+    .eng-input:focus, .eng-select:focus {
+      border-color: var(--border-focus);
+    }
+
+    .mc-summary-row {
+      display: flex;
+      align-items: stretch;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .mc-hero-card {
+      background: linear-gradient(180deg, #15213a 0%, #0f172a 100%);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 10px 14px;
+      min-width: 130px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+    }
+    .mc-hero-label {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .mc-hero-val {
+      font-family: var(--font-mono);
+      font-size: 22px;
+      font-weight: 700;
+      line-height: 1.2;
+    }
+    .mc-hero-val.good { color: var(--accent-emerald); }
+    .mc-hero-val.warn { color: var(--accent-amber); }
+    .mc-hero-val.bad { color: var(--accent-rose); }
+    .mc-hero-val.info { color: var(--accent-cyan); }
+
+    .mc-hist-card {
+      flex: 1;
+      min-width: 240px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      padding: 8px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .mc-hist-bars {
+      display: flex;
+      align-items: flex-end;
+      gap: 4px;
+      height: 78px;
+      padding: 4px 2px 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .mc-bar-col {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      height: 100%;
+      gap: 2px;
+    }
+
+    .mc-bar-count {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--text-muted);
+    }
+
+    .mc-bar-fill {
+      width: 100%;
+      min-height: 2px;
+      border-radius: 3px 3px 0 0;
+      background: linear-gradient(180deg, #38bdf8 0%, #0284c7 100%);
+      transition: height 0.25s ease;
+    }
+
+    .mc-hist-axis {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-muted);
+    }
+
+    .sens-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .sens-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .sens-pill .s-val.pos { color: var(--accent-emerald); font-weight: 600; }
+    .sens-pill .s-val.neg { color: var(--accent-rose); font-weight: 600; }
+    .sens-pill .s-val.neu { color: var(--accent-cyan); font-weight: 600; }
+
+    .bom-row-modified td { background: rgba(56, 189, 248, 0.06); }
+    .bom-row-added td { background: rgba(52, 211, 153, 0.07); }
+    .bom-row-removed td { background: rgba(251, 113, 133, 0.07); }
+    .bom-row-unchanged td { color: var(--text-secondary); }
+
+    .legend-swatch {
+      width: 14px;
+      height: 9px;
+      border-radius: 2px;
+      display: inline-block;
+      border: 1px dashed rgba(56, 189, 248, 0.65);
+      background: rgba(56, 189, 248, 0.22);
+    }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(4, 7, 15, 0.74);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      padding: 18px;
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal-dialog {
+      width: 100%;
+      max-width: 640px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-mid);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-modal);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      max-height: 90vh;
+    }
+
+    .modal-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: #0c1324;
+    }
+
+    .modal-title {
+      font-size: 15px;
+      font-weight: 650;
+      color: #f8fafc;
+    }
+
+    .modal-close {
+      background: transparent;
+      border: none;
+      color: var(--text-secondary);
+      font-size: 20px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 2px 6px;
+      border-radius: 5px;
+    }
+    .modal-close:hover {
+      background: var(--bg-surface);
+      color: #fff;
+    }
+
+    .modal-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 12px 18px 0;
+      border-bottom: 1px solid var(--border-subtle);
+      background: #0c1324;
+    }
+
+    .modal-tab {
+      padding: 8px 14px;
+      border: 1px solid transparent;
+      border-bottom: none;
+      border-radius: 8px 8px 0 0;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .modal-tab.active {
+      background: var(--bg-panel);
+      border-color: var(--border-subtle);
+      color: #f8fafc;
+      margin-bottom: -1px;
+    }
+
+    .modal-body {
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+    }
+
+    .key-row {
+      display: flex;
+      gap: 6px;
+    }
+
+    .test-result {
+      padding: 8px 11px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      display: none;
+    }
+    .test-result.ok {
+      display: block;
+      background: var(--accent-emerald-dim);
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      color: #a7f3d0;
+    }
+    .test-result.err {
+      display: block;
+      background: var(--accent-rose-dim);
+      border: 1px solid rgba(251, 113, 133, 0.35);
+      color: #fecdd3;
+    }
+
+    .modal-footer {
+      padding: 12px 18px;
+      border-top: 1px solid var(--border-subtle);
+      background: #0c1324;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Toast */
+    .toast-stack {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 200;
+      pointer-events: none;
+    }
+
+    .toast {
+      background: #131f37;
+      border: 1px solid var(--border-mid);
+      border-left: 3px solid var(--accent-cyan);
+      color: #f1f5f9;
+      padding: 9px 14px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+      animation: fadeSlide 0.18s ease-out;
+    }
+    .toast.ok { border-left-color: var(--accent-emerald); }
+    .toast.err { border-left-color: var(--accent-rose); }
+  </style>
+</head>
+<body>
+  <!-- Top Header -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="2 12 6 12 9 4 14 20 17 12 22 12"></polyline>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-name">Spice<span>Pilot</span></div>
+          <div class="brand-sub">AI 闭环 SPICE 电路仿真工作台</div>
+        </div>
+      </div>
+
+      <div id="enginePill" class="engine-pill" title="正在检测本机 ngspice 仿真引擎...">
+        <span id="engineDot" class="status-dot"></span>
+        <span id="engineLabel">检测引擎中...</span>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="provider-pills" role="group" aria-label="快捷切换模型提供商">
+        <button type="button" class="prov-pill" data-provider="deepseek">
+          <span class="status-dot" id="dot-deepseek"></span> DeepSeek
+        </button>
+        <button type="button" class="prov-pill" data-provider="openai">
+          <span class="status-dot" id="dot-openai"></span> GPT
+        </button>
+        <button type="button" class="prov-pill" data-provider="gemini">
+          <span class="status-dot" id="dot-gemini"></span> Gemini
+        </button>
+      </div>
+
+      <button type="button" id="btnOpenConfig" class="btn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        模型配置 (DS / GPT / Gemini)
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="workspace">
+    <!-- Left Panel: Circuit & Goal -->
+    <aside class="left-panel">
+      <!-- Example Circuits -->
+      <section class="section-card">
+        <div class="section-header">
+          <div class="section-title">内置经典电路示例</div>
+          <span class="badge badge-muted" id="activeExampleBadge">5 组基准</span>
+        </div>
+        <div class="example-chips" id="exampleChips"></div>
+      </section>
+
+      <!-- SPICE Netlist Editor -->
+      <section class="section-card">
+        <div class="section-header">
+          <div class="section-title">SPICE 网表编辑器</div>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            <span id="validationBadge" class="badge badge-muted">就绪</span>
+            <button type="button" id="btnSanitizeEda" class="btn btn-sm" title="清洗嘉立创EDA Pro / KiCad / LTspice 导出的网表">🧹 清洗 EDA 网表</button>
+            <button type="button" id="btnReloadExample" class="btn btn-sm" title="重置为当前示例原始网表">重置</button>
+          </div>
+        </div>
+        <div class="editor-shell">
+          <div id="lineNumbers" class="editor-gutter">1</div>
+          <textarea id="netlistInput" class="netlist-textarea" wrap="off" spellcheck="false" placeholder="* 在此粘贴或编辑 SPICE 网表 (.cir)..."></textarea>
+        </div>
+        <div id="sanitizeBanner" class="sanitize-banner">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <strong id="sanitizeTitle">🧹 EDA 网表清洗完成</strong>
+            <button type="button" id="btnCloseSanitize" class="btn btn-sm" style="padding:1px 6px;font-size:10.5px;">隐藏</button>
+          </div>
+          <ul id="sanitizeNotesList"></ul>
+        </div>
+      </section>
+
+      <!-- Tuning Goal & Parameters -->
+      <section class="section-card">
+        <div class="section-header">
+          <div class="section-title">AI 调优目标与参数</div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="goalInput">设计规格 / 调参目标</label>
+          <textarea id="goalInput" class="goal-input" placeholder="例如：使用 E24 标准阻容，将 -3dB 截止频率调至 1 kHz..."></textarea>
+        </div>
+
+        <div class="field-grid">
+          <div class="field-group">
+            <label class="field-label" for="outputNodeInput">输出测量节点</label>
+            <input id="outputNodeInput" class="field-input" value="out" placeholder="out" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="inputNodeInput">参考输入节点 (可选)</label>
+            <input id="inputNodeInput" class="field-input" value="in" placeholder="AC 传递函数用，如 in" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="eSeriesSelect">标准元件系列</label>
+            <select id="eSeriesSelect" class="field-select">
+              <option value="E24" selected>E24 (5% 常用标准)</option>
+              <option value="E96">E96 (1% 精密电阻)</option>
+              <option value="E12">E12 (10% 基础系列)</option>
+              <option value="none">不约束 (自由连续值)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="maxStepsInput">最大迭代步数</label>
+            <input id="maxStepsInput" class="field-input" type="number" min="1" max="30" value="10" />
+          </div>
+        </div>
+
+        <div class="field-grid">
+          <div class="field-group">
+            <label class="field-label" for="providerSelect">AI 模型厂商</label>
+            <select id="providerSelect" class="field-select">
+              <option value="deepseek">DeepSeek</option>
+              <option value="openai">OpenAI GPT</option>
+              <option value="gemini">Google Gemini</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="modelSelect">当前模型</label>
+            <select id="modelSelect" class="field-select"></select>
+          </div>
+        </div>
+
+        <!-- Primary Actions -->
+        <div class="action-row" style="margin-top:4px;">
+          <button type="button" id="btnSimulate" class="btn btn-emerald">
+            ⚡ 立即仿真 (ngspice)
+          </button>
+          <button type="button" id="btnAgent" class="btn btn-primary">
+            🤖 启动 AI 闭环调参
+          </button>
+        </div>
+
+        <!-- Deterministic Physics Tools Bar (No LLM API Key Required) -->
+        <div class="physics-bar">
+          <div class="physics-bar-head">
+            <span class="section-title" style="font-size:10.5px;color:var(--accent-amber);">
+              ⚙ 物理引擎数值工具 · 免 API Key
+            </span>
+            <button type="button" id="btnToggleOptPanel" class="btn btn-sm" style="padding:2px 7px;font-size:10.5px;">
+              自定义目标 ▾
+            </button>
+          </div>
+          <div class="physics-actions">
+            <button type="button" id="btnSciPyOpt" class="btn btn-amber" style="flex:1;">
+              ⚡ SciPy 自动寻优
+            </button>
+            <button type="button" id="btnQuickMc" class="btn btn-sm" title="切换至蒙特卡洛良率分析面板">🎲 良率</button>
+            <button type="button" id="btnQuickSweep" class="btn btn-sm" title="切换至参数扫描面板">📈 扫描</button>
+          </div>
+
+          <!-- Quick Optimizer Customization Panel -->
+          <div id="optQuickPanel" class="opt-quick-panel">
+            <div class="field-group">
+              <label class="field-label" for="optParamsInput">可调器件（逗号分隔，支持 <code>R1:1k..100k</code> 格式）</label>
+              <input id="optParamsInput" class="field-input" style="font-family:var(--font-mono);font-size:11.5px;padding:5px 8px;" placeholder="R1:1k..100k, C1:1n..1u" />
+            </div>
+            <div class="field-grid">
+              <div class="field-group">
+                <label class="field-label" for="optMetricSelect">主优化指标</label>
+                <select id="optMetricSelect" class="field-select" style="padding:5px 7px;font-size:11.5px;">
+                  <option value="f_3db_hz">f_-3dB 截止频率 (Hz)</option>
+                  <option value="dc_gain_db">DC Gain 直流增益 (dB)</option>
+                  <option value="peaking_db">Peaking 谐振峰 (dB)</option>
+                  <option value="ripple_mv">Ripple 输出纹波 (mV)</option>
+                  <option value="overshoot_pct">Overshoot 过冲 (%)</option>
+                  <option value="undershoot_pct">Undershoot 下冲 (%)</option>
+                  <option value="v_steady_mean_v">V_steady 稳态电压 (V)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="optTargetMode">约束方式 &amp; 目标值</label>
+                <div style="display:flex;gap:4px;">
+                  <select id="optTargetMode" class="field-select" style="width:74px;padding:5px 4px;font-size:11px;">
+                    <option value="target">等于</option>
+                    <option value="max">≤ 上限</option>
+                    <option value="min">≥ 下限</option>
+                  </select>
+                  <input id="optTargetVal" class="field-input" type="number" step="any" style="flex:1;padding:5px 6px;font-family:var(--font-mono);font-size:11.5px;" value="1000" />
+                </div>
+              </div>
+            </div>
+            <div class="field-grid">
+              <div class="field-group">
+                <label class="field-label" for="optSubMetricSelect">次级约束指标 (可选)</label>
+                <select id="optSubMetricSelect" class="field-select" style="padding:5px 7px;font-size:11.5px;">
+                  <option value="">无次级约束</option>
+                  <option value="peaking_db">Peaking ≤ (dB)</option>
+                  <option value="overshoot_pct">Overshoot ≤ (%)</option>
+                  <option value="undershoot_pct">Undershoot ≤ (%)</option>
+                  <option value="ripple_mv">Ripple ≤ (mV)</option>
+                  <option value="v_steady_mean_v">V_steady = (V)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="optSubVal">次级值 / 最大评估次数</label>
+                <div style="display:flex;gap:4px;">
+                  <input id="optSubVal" class="field-input" type="number" step="any" style="flex:1;padding:5px 6px;font-family:var(--font-mono);font-size:11.5px;" placeholder="如 0.3" />
+                  <input id="optMaxEvals" class="field-input" type="number" min="8" max="80" value="35" title="最大 ngspice 评估次数" style="width:58px;padding:5px 6px;font-family:var(--font-mono);font-size:11.5px;" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- SciPy Optimization Result Banner -->
+          <div id="optResultBar" class="opt-result-bar">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+              <strong id="optResultTitle" style="color:var(--accent-cyan);">⚡ SciPy 寻优完成</strong>
+              <span id="optResultMeta" class="badge badge-ok"></span>
+            </div>
+            <div id="optDiffPills" class="diff-pills"></div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" id="btnApplyOptNetlist" class="btn btn-sm btn-primary">↩️ 应用寻优网表到编辑器</button>
+              <button type="button" id="btnOptViewBom" class="btn btn-sm">📦 查看 BOM 变更</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Multi-Model Compare -->
+        <div class="compare-box">
+          <div class="compare-checks">
+            <label class="check-label"><input type="checkbox" class="cmp-check" value="deepseek" checked /> DeepSeek</label>
+            <label class="check-label"><input type="checkbox" class="cmp-check" value="openai" checked /> GPT</label>
+            <label class="check-label"><input type="checkbox" class="cmp-check" value="gemini" /> Gemini</label>
+          </div>
+          <button type="button" id="btnCompare" class="btn btn-violet btn-sm">
+            ⚖️ 多模型同台对比
+          </button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Right Panel: KPI + Chart + Tabs -->
+    <section class="right-panel">
+      <!-- Metric KPI Cards -->
+      <div class="kpi-grid" id="kpiGrid">
+        <div class="kpi-card" style="--kpi-accent:#38bdf8;">
+          <div class="kpi-label"><span>主物理指标</span></div>
+          <div class="kpi-value">--</div>
+          <div class="kpi-sub">点击“立即仿真”开始</div>
+        </div>
+        <div class="kpi-card" style="--kpi-accent:#34d399;">
+          <div class="kpi-label"><span>增益 / 稳态电压</span></div>
+          <div class="kpi-value">--</div>
+          <div class="kpi-sub">等待 ngspice 数据</div>
+        </div>
+        <div class="kpi-card" style="--kpi-accent:#a78bfa;">
+          <div class="kpi-label"><span>谐振峰 / 纹波</span></div>
+          <div class="kpi-value">--</div>
+          <div class="kpi-sub">支持 Baseline 对比</div>
+        </div>
+        <div class="kpi-card" style="--kpi-accent:#fbbf24;">
+          <div class="kpi-label"><span>相位 / 过冲</span></div>
+          <div class="kpi-value">--</div>
+          <div class="kpi-sub">真实物理引擎求解</div>
+        </div>
+      </div>
+
+      <!-- Interactive Canvas Chart -->
+      <div class="chart-card">
+        <div class="chart-header">
+          <div class="chart-title-group">
+            <span class="section-title" style="color:#f1f5f9;">交互式波形 / 波特图分析仪</span>
+            <span id="chartModeBadge" class="badge badge-cyan">待仿真</span>
+            <select id="iterSelect" class="field-select" style="width:auto;padding:3px 8px;font-size:11.5px;display:none;"></select>
+          </div>
+          <div class="chart-legend" id="chartLegend">
+            <span class="legend-item"><span class="legend-line" style="background:#38bdf8;"></span> 仿真曲线</span>
+          </div>
+        </div>
+
+        <div class="chart-wrap" id="chartWrap">
+          <canvas id="waveformCanvas"></canvas>
+          <div id="chartTooltip" class="chart-tooltip"></div>
+          <div id="chartEmpty" class="chart-empty">
+            <div style="font-size:13px;color:#94a3b8;">尚未绘制波形</div>
+            <div style="font-size:11.5px;">选择左侧经典电路或点击「⚡ 立即仿真 (ngspice)」查看实时曲线</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Tabbed View (6 Crisp Engineering Tabs) -->
+      <div class="tabs-card">
+        <div class="tab-bar">
+          <div class="tab-list">
+            <button type="button" class="tab-btn active" data-tab="trace">
+              <span id="tracePulse" class="pulse-dot"></span>
+              AI 闭环执行轨迹
+              <span id="traceCount" class="badge badge-muted">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="report">
+              工程诊断报告
+            </button>
+            <button type="button" class="tab-btn" data-tab="compare">
+              多模型对比
+              <span id="compareCount" class="badge badge-muted">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="mc">
+              🎲 蒙特卡洛良率
+            </button>
+            <button type="button" class="tab-btn" data-tab="sweep">
+              📈 参数扫描
+            </button>
+            <button type="button" class="tab-btn" data-tab="bom">
+              📦 BOM 变更单 (ECO)
+            </button>
+          </div>
+          <div id="runMetaBadge" style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);white-space:nowrap;"></div>
+        </div>
+
+        <!-- Tab 1: Live Trace -->
+        <div class="tab-pane active" id="pane-trace">
+          <div class="trace-empty" id="traceEmpty">
+            点击 <strong>「🤖 启动 AI 闭环调参」</strong>，实时观察大模型推理、器件值修改与 ngspice 物理仿真验证的全过程；或点击 <strong>「⚡ SciPy 自动寻优」</strong> 进行免 API Key 数值优化。
+          </div>
+          <div id="traceList" style="display:flex;flex-direction:column;gap:8px;"></div>
+        </div>
+
+        <!-- Tab 2: Engineering Report -->
+        <div class="tab-pane" id="pane-report">
+          <div class="report-toolbar">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="section-title">AI 工程诊断与器件清单</span>
+              <span id="reportProviderBadge" class="badge badge-muted">未生成</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="btnCopyNetlist" disabled>📋 复制最终网表</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnApplyNetlist" disabled>↩️ 写回左侧编辑器</button>
+              <button type="button" class="btn btn-sm" id="btnDownloadNetlist" disabled>⬇️ 下载 .cir</button>
+            </div>
+          </div>
+          <div id="reportPlotLinks" style="display:none;gap:8px;flex-wrap:wrap;"></div>
+          <div id="reportContent" class="markdown-body">
+            <div class="trace-empty">完成一次 AI 闭环调参后，此处将呈现完整的中文工程分析报告与最终标准件网表。</div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Multi-Model Comparison -->
+        <div class="tab-pane" id="pane-compare">
+          <div class="report-toolbar">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="section-title">同电路多模型实测横向对比</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button type="button" class="btn btn-sm btn-violet" id="btnOverlayCompare" disabled>📈 叠加全部模型曲线</button>
+            </div>
+          </div>
+          <div id="compareContent">
+            <div class="trace-empty">在左侧勾选 2~3 个模型并点击 <strong>「⚖️ 多模型同台对比」</strong>，将在同一电路与目标下并行测试并对比达标精度、仿真次数、Token 与耗时。</div>
+          </div>
+        </div>
+
+        <!-- Tab 4: Monte Carlo Yield Analysis -->
+        <div class="tab-pane" id="pane-mc">
+          <div class="eng-controls">
+            <div class="eng-field">
+              <label for="mcTrials">采样次数</label>
+              <input id="mcTrials" class="eng-input" type="number" min="3" max="100" value="20" style="width:62px;" />
+            </div>
+            <div class="eng-field">
+              <label for="mcRTol">R 容差%</label>
+              <input id="mcRTol" class="eng-input" type="number" step="0.5" min="0" max="50" value="1" style="width:56px;" />
+            </div>
+            <div class="eng-field">
+              <label for="mcCTol">C 容差%</label>
+              <input id="mcCTol" class="eng-input" type="number" step="1" min="0" max="50" value="10" style="width:56px;" />
+            </div>
+            <div class="eng-field">
+              <label for="mcLTol">L 容差%</label>
+              <input id="mcLTol" class="eng-input" type="number" step="1" min="0" max="50" value="10" style="width:56px;" />
+            </div>
+            <div class="eng-field">
+              <label for="mcDist">分布</label>
+              <select id="mcDist" class="eng-select" style="width:82px;">
+                <option value="gaussian" selected>高斯 3σ</option>
+                <option value="uniform">均匀分布</option>
+              </select>
+            </div>
+            <div class="eng-field">
+              <label for="mcSpecMetric">规格考核指标</label>
+              <select id="mcSpecMetric" class="eng-select" style="width:128px;">
+                <option value="">无规格限制</option>
+                <option value="f_3db_hz">f_3db_hz (Hz)</option>
+                <option value="dc_gain_db">dc_gain_db (dB)</option>
+                <option value="peaking_db">peaking_db (dB)</option>
+                <option value="ripple_mv">ripple_mv (mV)</option>
+                <option value="overshoot_pct">overshoot_pct (%)</option>
+                <option value="undershoot_pct">undershoot_pct (%)</option>
+                <option value="v_steady_mean_v">v_steady_mean_v (V)</option>
+              </select>
+            </div>
+            <div class="eng-field">
+              <label for="mcSpecMin">Spec Min</label>
+              <input id="mcSpecMin" class="eng-input" type="number" step="any" placeholder="可选" style="width:74px;" />
+            </div>
+            <div class="eng-field">
+              <label for="mcSpecMax">Spec Max</label>
+              <input id="mcSpecMax" class="eng-input" type="number" step="any" placeholder="可选" style="width:74px;" />
+            </div>
+            <button type="button" id="btnRunMc" class="btn btn-emerald btn-sm" style="height:28px;">🎲 运行蒙特卡洛</button>
+          </div>
+          <div id="mcContent">
+            <div class="trace-empty">配置 R/C/L 容差与生产规格范围后点击 <strong>「🎲 运行蒙特卡洛」</strong>，实时计算量产良率 (Yield %)、制程能力指数 (Cpk)、分布直方图，并在主画布绘制 <strong>Min/Max 容差包络带</strong>。</div>
+          </div>
+        </div>
+
+        <!-- Tab 5: Parameter Sweep -->
+        <div class="tab-pane" id="pane-sweep">
+          <div class="eng-controls">
+            <div class="eng-field">
+              <label for="sweepTarget">扫描器件 / 参数</label>
+              <select id="sweepTarget" class="eng-select" style="width:118px;"></select>
+            </div>
+            <div class="eng-field">
+              <label for="sweepStart">起始值 Start</label>
+              <input id="sweepStart" class="eng-input" placeholder="如 1k" style="width:74px;" />
+            </div>
+            <div class="eng-field">
+              <label for="sweepStop">终止值 Stop</label>
+              <input id="sweepStop" class="eng-input" placeholder="如 100k" style="width:74px;" />
+            </div>
+            <div class="eng-field">
+              <label for="sweepSteps">步数</label>
+              <input id="sweepSteps" class="eng-input" type="number" min="2" max="15" value="6" style="width:52px;" />
+            </div>
+            <div class="eng-field">
+              <label for="sweepScale">刻度</label>
+              <select id="sweepScale" class="eng-select" style="width:68px;">
+                <option value="log" selected>对数</option>
+                <option value="linear">线性</option>
+              </select>
+            </div>
+            <div class="eng-field" style="flex:1;min-width:130px;">
+              <label for="sweepValues">或自定义值列表（逗号分隔，优先于起止值）</label>
+              <input id="sweepValues" class="eng-input" placeholder="例如: 1k, 2.2k, 4.7k, 10k, 22k" style="width:100%;" />
+            </div>
+            <button type="button" id="btnRunSweep" class="btn btn-primary btn-sm" style="height:28px;">📈 运行扫描</button>
+          </div>
+          <div id="sweepContent">
+            <div class="trace-empty">选择网表中的任意被动器件或 <code>.param</code> 参数，点击 <strong>「📈 运行扫描」</strong> 查看归一化灵敏度 <code>d(metric)/d(param)</code> 并在主画布叠加多色参数曲线族。</div>
+          </div>
+        </div>
+
+        <!-- Tab 6: BOM ECO Diff -->
+        <div class="tab-pane" id="pane-bom">
+          <div class="report-toolbar">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="section-title">📦 BOM 工程变更单 (ECO)</span>
+              <span id="bomStatusBadge" class="badge badge-muted">等待对比</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="btnSetBomBase" title="将当前编辑器中的网表标记为新的对比基线">📌 设为基线</button>
+              <button type="button" class="btn btn-sm" id="btnRefreshBom">🔄 刷新对比</button>
+              <button type="button" class="btn btn-sm" id="btnCopyBomMd" disabled>📋 复制 Markdown</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnDownloadBomCsv" disabled>⬇️ 下载 CSV</button>
+            </div>
+          </div>
+          <div id="bomContent">
+            <div class="trace-empty">修改网表或运行 <strong>AI 闭环调参 / SciPy 自动寻优</strong> 后，此处将自动对比基线与当前/优化网表，生成带 E24/E96 标准件推荐与采购规格的 BOM 变更单。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Provider Configuration Modal -->
+  <div id="configModal" class="modal-backdrop">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-header">
+        <div class="modal-title" id="modalTitle">模型 API 配置 (DeepSeek / GPT / Gemini)</div>
+        <button type="button" id="btnModalClose" class="modal-close" aria-label="关闭">&times;</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button type="button" class="modal-tab active" data-mtab="deepseek">
+          <span class="status-dot" id="mdot-deepseek"></span> DeepSeek
+        </button>
+        <button type="button" class="modal-tab" data-mtab="openai">
+          <span class="status-dot" id="mdot-openai"></span> OpenAI GPT
+        </button>
+        <button type="button" class="modal-tab" data-mtab="gemini">
+          <span class="status-dot" id="mdot-gemini"></span> Google Gemini
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field-group">
+          <label class="field-label" for="cfgApiKey">
+            API Key <span id="cfgKeyPreview" style="color:var(--accent-emerald);margin-left:6px;font-family:var(--font-mono);"></span>
+          </label>
+          <div class="key-row">
+            <input id="cfgApiKey" class="field-input" type="password" autocomplete="off" placeholder="输入新的 API Key（留空则保持已配置密钥不变）" />
+            <button id="btnToggleKey" class="btn btn-sm" type="button">显示</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="cfgBaseUrl">Base URL（支持官方地址或中转代理）</label>
+          <input id="cfgBaseUrl" class="field-input" placeholder="例如 https://api.deepseek.com" />
+        </div>
+
+        <div class="field-grid">
+          <div class="field-group">
+            <label class="field-label" for="cfgPresetModel">预设模型快捷选择</label>
+            <select id="cfgPresetModel" class="field-select"></select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="cfgCustomModel">生效模型名称（可自定义）</label>
+            <input id="cfgCustomModel" class="field-input" placeholder="输入任意模型 ID" />
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:16px;padding-top:2px;">
+          <label class="check-label">
+            <input type="checkbox" id="cfgSaveEnv" checked /> 同时持久化写入项目 `.env` 文件
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="cfgSetDefault" /> 设为默认厂商
+          </label>
+        </div>
+
+        <div id="cfgTestResult" class="test-result"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btnTestConn" class="btn" type="button">
+          🔌 测试连通性
+        </button>
+        <div style="display:flex;gap:8px;">
+          <button id="btnModalCancel" class="btn" type="button">取消</button>
+          <button id="btnSaveCfg" class="btn btn-primary" type="button">💾 保存配置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack"></div>
+
+  <script>
+    // =========================================================================
+    // Application State
+    // =========================================================================
+    const state = {
+      config: null,
+      engine: null,
+      examples: [],
+      currentExample: null,
+      activeProvider: "deepseek",
+      modalProvider: "deepseek",
+      isStreaming: false,
+      abortController: null,
+      // Simulation & AI Run state
+      initialNetlist: "",
+      lastOptNetlist: "",
+      baselineMetrics: null,
+      tunedMetrics: null,
+      baselineSeries: null,
+      tunedSeries: null,
+      overlayCurves: [], // [{label, color, dashed, series}]
+      mcEnvelope: null,  // {kind, x, nominal_y, min_y, mean_y, max_y}
+      mcResult: null,
+      mcSelectedMetric: null,
+      sweepResult: null,
+      bomResult: null,
+      iterations: [],
+      finalNetlist: "",
+      finalReport: "",
+      compareResults: [],
+      traceCount: 0,
+      // Hover state for canvas
+      hoverX: null,
+      lastPlotLayout: null,
+    };
+
+    const PROVIDER_LABELS = {
+      deepseek: "DeepSeek",
+      openai: "GPT",
+      gemini: "Gemini",
+    };
+
+    const PROVIDER_COLORS = {
+      deepseek: "#38bdf8",
+      openai: "#34d399",
+      gemini: "#a78bfa",
+    };
+
+    const SWEEP_PALETTE = [
+      "#38bdf8", "#34d399", "#fbbf24", "#f472b6",
+      "#a78bfa", "#fb923c", "#2dd4bf", "#e879f9",
+      "#60a5fa", "#4ade80", "#facc15", "#f87171",
+    ];
+
+    const EXAMPLE_ENG_PRESETS = {
+      rc_lowpass: {
+        optParamsStr: "R1:1k..100k, C1:1n..1u",
+        optMetric: "f_3db_hz",
+        optMode: "target",
+        optVal: 1000,
+        optSubMetric: "",
+        optSubVal: "",
+        optMaxEvals: 35,
+        mcMetric: "f_3db_hz",
+        mcMin: 120,
+        mcMax: 200,
+        sweepTarget: "R1",
+        sweepStart: "1k",
+        sweepStop: "100k",
+        sweepSteps: 6,
+        sweepScale: "log",
+      },
+      opamp_noninv: {
+        optParamsStr: "Rf:1k..200k, Rg:1k..50k",
+        optMetric: "dc_gain_db",
+        optMode: "target",
+        optVal: 20,
+        optSubMetric: "",
+        optSubVal: "",
+        optMaxEvals: 35,
+        mcMetric: "dc_gain_db",
+        mcMin: 5.5,
+        mcMax: 6.5,
+        sweepTarget: "Rf",
+        sweepStart: "10k",
+        sweepStop: "150k",
+        sweepSteps: 6,
+        sweepScale: "log",
+      },
+      sallen_key_lpf: {
+        optParamsStr: "R1:1k..50k, R2:1k..50k, C1:1n..100n, C2:500p..50n",
+        optMetric: "f_3db_hz",
+        optMode: "target",
+        optVal: 10000,
+        optSubMetric: "peaking_db",
+        optSubVal: 0.3,
+        optMaxEvals: 45,
+        mcMetric: "f_3db_hz",
+        mcMin: 1200,
+        mcMax: 2200,
+        sweepTarget: "R1",
+        sweepStart: "2k",
+        sweepStop: "20k",
+        sweepSteps: 6,
+        sweepScale: "log",
+      },
+      buck_converter: {
+        optParamsStr: "L1:10u..220u, C1:10u..470u",
+        optMetric: "ripple_mv",
+        optMode: "max",
+        optVal: 25,
+        optSubMetric: "overshoot_pct",
+        optSubVal: 10,
+        optMaxEvals: 30,
+        mcMetric: "ripple_mv",
+        mcMin: 0,
+        mcMax: 250,
+        sweepTarget: "C1",
+        sweepStart: "10u",
+        sweepStop: "220u",
+        sweepSteps: 6,
+        sweepScale: "log",
+      },
+      ldo_regulator: {
+        optParamsStr: "Cout:2.2u..220u, Resr:10m..500m, Ccomp:4.7n..220n",
+        optMetric: "undershoot_pct",
+        optMode: "max",
+        optVal: 3.0,
+        optSubMetric: "overshoot_pct",
+        optSubVal: 3.0,
+        optMaxEvals: 30,
+        mcMetric: "undershoot_pct",
+        mcMin: 0,
+        mcMax: 8,
+        sweepTarget: "Cout",
+        sweepStart: "2.2u",
+        sweepStop: "100u",
+        sweepSteps: 6,
+        sweepScale: "log",
+      },
+    };
+
+    // =========================================================================
+    // Utilities
+    // =========================================================================
+    function escHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function showToast(msg, kind = "info") {
+      const stack = document.getElementById("toastStack");
+      const el = document.createElement("div");
+      el.className = `toast ${kind}`;
+      el.textContent = msg;
+      stack.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = "0";
+        el.style.transition = "opacity 0.25s";
+        setTimeout(() => el.remove(), 260);
+      }, 3200);
+    }
+
+    function formatFreq(hz) {
+      if (hz === null || hz === undefined || Number.isNaN(hz)) return "--";
+      const abs = Math.abs(hz);
+      if (abs >= 1e6) return (hz / 1e6).toFixed(2) + " MHz";
+      if (abs >= 1e3) return (hz / 1e3).toFixed(2) + " kHz";
+      return hz.toFixed(1) + " Hz";
+    }
+
+    function formatTime(sec) {
+      if (sec === null || sec === undefined || Number.isNaN(sec)) return "--";
+      const abs = Math.abs(sec);
+      if (abs >= 1) return sec.toFixed(3) + " s";
+      if (abs >= 1e-3) return (sec * 1e3).toFixed(3) + " ms";
+      if (abs >= 1e-6) return (sec * 1e6).toFixed(2) + " µs";
+      return (sec * 1e9).toFixed(1) + " ns";
+    }
+
+    function formatNum(val, digits = 2, unit = "") {
+      if (val === null || val === undefined || Number.isNaN(val)) return "--";
+      return Number(val).toFixed(digits) + (unit ? " " + unit : "");
+    }
+
+    // =========================================================================
+    // Editor Line Numbers Sync
+    // =========================================================================
+    const netlistEl = document.getElementById("netlistInput");
+    const gutterEl = document.getElementById("lineNumbers");
+
+    function updateLineNumbers() {
+      const count = Math.max(1, netlistEl.value.split("\n").length);
+      let html = "";
+      for (let i = 1; i <= count; i++) html += i + "\n";
+      gutterEl.textContent = html;
+    }
+
+    netlistEl.addEventListener("input", () => {
+      updateLineNumbers();
+      refreshSweepTargets();
+    });
+    netlistEl.addEventListener("scroll", () => {
+      gutterEl.scrollTop = netlistEl.scrollTop;
+    });
+    netlistEl.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const start = netlistEl.selectionStart;
+        const end = netlistEl.selectionEnd;
+        netlistEl.value = netlistEl.value.substring(0, start) + "  " + netlistEl.value.substring(end);
+        netlistEl.selectionStart = netlistEl.selectionEnd = start + 2;
+        updateLineNumbers();
+      }
+    });
+
+    // =========================================================================
+    // Initialization & Status Hydration
+    // =========================================================================
+    async function initApp() {
+      try {
+        const res = await fetch("/api/status");
+        const data = await res.json();
+        state.config = data.config;
+        state.engine = data.engine;
+        state.examples = data.examples || [];
+        renderEngineStatus();
+        renderProviderStatus();
+        renderExampleChips();
+        selectProvider(state.config.default_provider || "deepseek");
+
+        if (state.config.max_steps) {
+          document.getElementById("maxStepsInput").value = state.config.max_steps;
+        }
+
+        // Load first example automatically and run an initial deterministic baseline simulation
+        if (state.examples.length > 0) {
+          await loadExample(state.examples[0].name, true);
+        }
+      } catch (err) {
+        showToast("无法连接到 SpicePilot 后端: " + err.message, "err");
+      }
+    }
+
+    function renderEngineStatus() {
+      const pill = document.getElementById("enginePill");
+      const dot = document.getElementById("engineDot");
+      const label = document.getElementById("engineLabel");
+      const eng = state.engine;
+      if (!eng || !eng.available) {
+        dot.className = "status-dot err";
+        label.textContent = "ngspice 未检测到";
+        pill.title = "请安装 嘉立创EDA Pro 仿真插件 或 ngspice CLI，或配置 NGSPICE_DLL_PATH";
+        return;
+      }
+      dot.className = "status-dot ok";
+      const engineName = eng.backend === "ngspice_dll" ? "ngspice.dll" : "ngspice CLI";
+      label.textContent = `${engineName} · ${eng.source}`;
+      pill.title = `后端: ${eng.backend}\n路径: ${eng.path}`;
+    }
+
+    function renderProviderStatus() {
+      if (!state.config || !state.config.providers) return;
+      for (const prov of ["deepseek", "openai", "gemini"]) {
+        const info = state.config.providers[prov];
+        const ok = info && info.configured;
+        const dot = document.getElementById(`dot-${prov}`);
+        const mdot = document.getElementById(`mdot-${prov}`);
+        if (dot) dot.className = "status-dot " + (ok ? "ok" : "warn");
+        if (mdot) mdot.className = "status-dot " + (ok ? "ok" : "warn");
+      }
+    }
+
+    function selectProvider(prov) {
+      state.activeProvider = prov;
+      document.querySelectorAll(".prov-pill").forEach((el) => {
+        el.classList.toggle("active", el.dataset.provider === prov);
+      });
+      document.getElementById("providerSelect").value = prov;
+      populateModelSelect(prov);
+    }
+
+    function populateModelSelect(prov) {
+      const sel = document.getElementById("modelSelect");
+      sel.innerHTML = "";
+      const info = state.config?.providers?.[prov];
+      const presets = info?.preset_models || [];
+      const current = info?.model || presets[0] || "";
+      const list = [...presets];
+      if (current && !list.includes(current)) list.unshift(current);
+      for (const m of list) {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        if (m === current) opt.selected = true;
+        sel.appendChild(opt);
+      }
+    }
+
+    function renderExampleChips() {
+      const container = document.getElementById("exampleChips");
+      container.innerHTML = "";
+      for (const ex of state.examples) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip";
+        btn.dataset.example = ex.name;
+        btn.innerHTML = `<span>${escHtml(ex.label)}</span><span class="chip-tag">${escHtml(ex.analysis || "SPICE")}</span>`;
+        btn.title = ex.title;
+        btn.addEventListener("click", () => loadExample(ex.name, true));
+        container.appendChild(btn);
+      }
+    }
+
+    async function loadExample(name, autoSimulate = false) {
+      try {
+        const res = await fetch(`/api/examples/${encodeURIComponent(name)}`);
+        if (!res.ok) throw new Error("加载示例失败");
+        const data = await res.json();
+        state.currentExample = data;
+        state.initialNetlist = data.netlist;
+        state.lastOptNetlist = "";
+        state.finalNetlist = "";
+        netlistEl.value = data.netlist;
+        updateLineNumbers();
+        document.getElementById("sanitizeBanner").classList.remove("visible");
+        document.getElementById("optResultBar").classList.remove("visible");
+        document.getElementById("goalInput").value = data.default_goal || "";
+        document.getElementById("outputNodeInput").value = data.output_node || "out";
+        document.getElementById("inputNodeInput").value = data.input_node || "";
+        document.getElementById("activeExampleBadge").textContent = data.label || data.name;
+
+        document.querySelectorAll(".chip").forEach((el) => {
+          el.classList.toggle("active", el.dataset.example === data.name);
+        });
+
+        // Clear previous comparison / MC / sweep state when switching circuit
+        state.iterations = [];
+        state.tunedMetrics = null;
+        state.tunedSeries = null;
+        state.overlayCurves = [];
+        state.mcEnvelope = null;
+        state.mcResult = null;
+        state.sweepResult = null;
+        state.bomResult = null;
+        document.getElementById("iterSelect").style.display = "none";
+
+        applyExampleEngPreset(data.name);
+        refreshSweepTargets(EXAMPLE_ENG_PRESETS[data.name]?.sweepTarget);
+
+        if (autoSimulate) {
+          await runSingleSimulation(true);
+        }
+      } catch (err) {
+        showToast(err.message, "err");
+      }
+    }
+
+    function applyExampleEngPreset(name) {
+      const p = EXAMPLE_ENG_PRESETS[name];
+      if (!p) return;
+      document.getElementById("optParamsInput").value = p.optParamsStr || "";
+      document.getElementById("optMetricSelect").value = p.optMetric || "f_3db_hz";
+      document.getElementById("optTargetMode").value = p.optMode || "target";
+      document.getElementById("optTargetVal").value = p.optVal ?? "";
+      document.getElementById("optSubMetricSelect").value = p.optSubMetric || "";
+      document.getElementById("optSubVal").value = p.optSubVal ?? "";
+      document.getElementById("optMaxEvals").value = p.optMaxEvals || 35;
+
+      document.getElementById("mcSpecMetric").value = p.mcMetric || "";
+      document.getElementById("mcSpecMin").value = p.mcMin !== undefined && p.mcMin !== "" ? p.mcMin : "";
+      document.getElementById("mcSpecMax").value = p.mcMax !== undefined && p.mcMax !== "" ? p.mcMax : "";
+
+      document.getElementById("sweepStart").value = p.sweepStart || "";
+      document.getElementById("sweepStop").value = p.sweepStop || "";
+      document.getElementById("sweepSteps").value = p.sweepSteps || 6;
+      document.getElementById("sweepScale").value = p.sweepScale || "log";
+      document.getElementById("sweepValues").value = "";
+    }
+
+    function reloadCurrentExample() {
+      if (state.currentExample) {
+        loadExample(state.currentExample.name, true);
+        showToast(`已重置为示例：${state.currentExample.label}`, "ok");
+      }
+    }
+
+    // =========================================================================
+    // Config Modal (DS / GPT / Gemini)
+    // =========================================================================
+    function openConfigModal() {
+      document.getElementById("configModal").classList.add("open");
+      switchModalProvider(state.activeProvider || "deepseek");
+    }
+
+    function closeConfigModal() {
+      document.getElementById("configModal").classList.remove("open");
+    }
+
+    function switchModalProvider(prov) {
+      state.modalProvider = prov;
+      document.querySelectorAll(".modal-tab").forEach((el) => {
+        el.classList.toggle("active", el.dataset.mtab === prov);
+      });
+      const info = state.config?.providers?.[prov] || {};
+      const keyInput = document.getElementById("cfgApiKey");
+      keyInput.value = "";
+      keyInput.type = "password";
+      document.getElementById("cfgKeyPreview").textContent = info.configured
+        ? `已配置 (${info.key_preview})`
+        : "未配置";
+      document.getElementById("cfgBaseUrl").value = info.base_url || "";
+
+      const presetSel = document.getElementById("cfgPresetModel");
+      presetSel.innerHTML = "";
+      const presets = info.preset_models || [];
+      for (const m of presets) {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m;
+        if (m === info.model) opt.selected = true;
+        presetSel.appendChild(opt);
+      }
+      document.getElementById("cfgCustomModel").value = info.model || presets[0] || "";
+      document.getElementById("cfgSetDefault").checked = state.config?.default_provider === prov;
+
+      const testEl = document.getElementById("cfgTestResult");
+      testEl.className = "test-result";
+      testEl.textContent = "";
+    }
+
+    function onPresetModelPick() {
+      document.getElementById("cfgCustomModel").value = document.getElementById("cfgPresetModel").value;
+    }
+
+    function toggleKeyVisibility() {
+      const inp = document.getElementById("cfgApiKey");
+      inp.type = inp.type === "password" ? "text" : "password";
+    }
+
+    async function saveProviderConfig() {
+      const btn = document.getElementById("btnSaveCfg");
+      btn.disabled = true;
+      try {
+        const payload = {
+          provider: state.modalProvider,
+          api_key: document.getElementById("cfgApiKey").value.trim() || null,
+          base_url: document.getElementById("cfgBaseUrl").value.trim(),
+          model: document.getElementById("cfgCustomModel").value.trim(),
+          save_env: document.getElementById("cfgSaveEnv").checked,
+          set_default: document.getElementById("cfgSetDefault").checked,
+        };
+        const res = await fetch("/api/config/provider", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "保存失败");
+        state.config = data.config;
+        renderProviderStatus();
+        if (payload.set_default || state.activeProvider === state.modalProvider) {
+          selectProvider(state.modalProvider);
+        }
+        switchModalProvider(state.modalProvider);
+        showToast(
+          `${PROVIDER_LABELS[state.modalProvider]} 配置已更新` + (data.saved_env ? "（已写入 .env）" : ""),
+          "ok"
+        );
+      } catch (err) {
+        showToast("保存失败: " + err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function testProviderConnection() {
+      const btn = document.getElementById("btnTestConn");
+      const out = document.getElementById("cfgTestResult");
+      btn.disabled = true;
+      btn.textContent = "⏳ 测试中...";
+      out.className = "test-result";
+      out.textContent = "";
+      try {
+        const payload = {
+          provider: state.modalProvider,
+          model: document.getElementById("cfgCustomModel").value.trim() || null,
+          api_key: document.getElementById("cfgApiKey").value.trim() || null,
+          base_url: document.getElementById("cfgBaseUrl").value.trim() || null,
+        };
+        const res = await fetch("/api/config/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          out.className = "test-result ok";
+          out.textContent = `✓ 连通成功 | ${data.provider} / ${data.model} | 延迟 ${data.latency_ms} ms | 响应: "${data.reply}"`;
+        } else {
+          out.className = "test-result err";
+          out.textContent = `✗ 连通失败 | ${data.error || "未知错误"}`;
+        }
+      } catch (err) {
+        out.className = "test-result err";
+        out.textContent = `✗ 请求失败: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🔌 测试连通性";
+      }
+    }
+
+    // =========================================================================
+    // Single Deterministic Simulation (ngspice)
+    // =========================================================================
+    async function runSingleSimulation(silent = false) {
+      const netlist = netlistEl.value.trim();
+      if (!netlist) {
+        showToast("请先输入 SPICE 网表", "err");
+        return;
+      }
+      const btn = document.getElementById("btnSimulate");
+      btn.disabled = true;
+      if (!silent) btn.textContent = "⏳ ngspice 求解中...";
+
+      try {
+        const res = await fetch("/api/simulate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            netlist,
+            output_node: document.getElementById("outputNodeInput").value.trim() || null,
+            input_node: document.getElementById("inputNodeInput").value.trim() || null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "仿真请求失败");
+
+        updateValidationBadge(data.validation);
+
+        if (!data.ok) {
+          const msg = (data.errors && data.errors[0]) || data.metrics?.errors?.[0] || "ngspice 仿真失败";
+          showToast(msg, "err");
+          return;
+        }
+
+        state.baselineMetrics = data.metrics;
+        state.tunedMetrics = null;
+        state.baselineSeries = data.chart_series;
+        state.tunedSeries = null;
+        state.overlayCurves = [];
+        state.mcEnvelope = null;
+        document.getElementById("iterSelect").style.display = "none";
+
+        renderKPIs(state.baselineMetrics, null);
+        renderChart();
+        if (!silent) {
+          showToast(`ngspice 仿真完成 (${data.metrics.elapsed_ms} ms)`, "ok");
+        }
+      } catch (err) {
+        showToast("仿真错误: " + err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ 立即仿真 (ngspice)";
+      }
+    }
+
+    function updateValidationBadge(v) {
+      const el = document.getElementById("validationBadge");
+      if (!v) return;
+      if (!v.valid) {
+        el.className = "badge badge-err";
+        el.textContent = `语法异常 (${v.errors.length})`;
+        el.title = v.errors.join("\n");
+      } else if (v.warnings && v.warnings.length > 0) {
+        el.className = "badge badge-warn";
+        el.textContent = `有效 · ${v.warnings.length} 警告`;
+        el.title = v.warnings.join("\n");
+      } else {
+        const cnt = v.summary?.components?.length || 0;
+        el.className = "badge badge-ok";
+        el.textContent = `有效 · ${cnt} 器件`;
+        el.title = `节点: ${(v.summary?.nodes || []).join(", ")}`;
+      }
+    }
+
+    // =========================================================================
+    // AI Closed-Loop Tuning (SSE Stream)
+    // =========================================================================
+    function toggleAgentRun() {
+      if (state.isStreaming) {
+        if (state.abortController) state.abortController.abort();
+        return;
+      }
+      runAgentStream();
+    }
+
+    async function runAgentStream() {
+      const netlist = netlistEl.value.trim();
+      const goal = document.getElementById("goalInput").value.trim();
+      if (!netlist || !goal) {
+        showToast("请确保网表与调优目标均已填写", "err");
+        return;
+      }
+
+      const prov = state.activeProvider;
+      const model = document.getElementById("modelSelect").value;
+      if (state.config?.providers?.[prov] && !state.config.providers[prov].configured) {
+        showToast(`尚未配置 ${PROVIDER_LABELS[prov]} 的 API Key，请先在右上角完成配置`, "err");
+        openConfigModal();
+        return;
+      }
+
+      // Reset trace & UI
+      state.isStreaming = true;
+      state.abortController = new AbortController();
+      state.traceCount = 0;
+      state.iterations = [];
+      state.overlayCurves = [];
+      state.mcEnvelope = null;
+      document.getElementById("traceList").innerHTML = "";
+      document.getElementById("traceEmpty").style.display = "none";
+      document.getElementById("traceCount").textContent = "0";
+      document.getElementById("tracePulse").classList.add("running");
+      document.getElementById("runMetaBadge").textContent = `运行中 · ${PROVIDER_LABELS[prov]} / ${model}`;
+      switchTab("trace");
+
+      const btn = document.getElementById("btnAgent");
+      btn.className = "btn btn-danger";
+      btn.textContent = "⏹ 停止 AI 调参";
+      document.getElementById("btnSimulate").disabled = true;
+      document.getElementById("btnCompare").disabled = true;
+
+      let liveBaselineMetrics = null;
+
+      try {
+        const response = await fetch("/api/agent/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: state.abortController.signal,
+          body: JSON.stringify({
+            netlist,
+            goal,
+            provider: prov,
+            model,
+            output_node: document.getElementById("outputNodeInput").value.trim() || "out",
+            input_node: document.getElementById("inputNodeInput").value.trim() || null,
+            e_series: document.getElementById("eSeriesSelect").value,
+            max_steps: parseInt(document.getElementById("maxStepsInput").value, 10) || 10,
+          }),
+        });
+
+        if (!response.ok) {
+          const errText = await response.text();
+          throw new Error(errText || `HTTP ${response.status}`);
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith(":")) continue;
+            if (!line.startsWith("data:")) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr) continue;
+            let ev;
+            try {
+              ev = JSON.parse(jsonStr);
+            } catch {
+              continue;
+            }
+            liveBaselineMetrics = handleAgentEvent(ev, liveBaselineMetrics);
+          }
+        }
+      } catch (err) {
+        if (err.name === "AbortError") {
+          appendTraceCard("kind-error", "任务已手动中止", "用户终止了 AI 闭环流式会话。", "");
+          showToast("已中止 AI 调参", "info");
+        } else {
+          appendTraceCard("kind-error", "流式运行错误", escHtml(err.message), "");
+          showToast("AI 运行异常: " + err.message, "err");
+        }
+      } finally {
+        state.isStreaming = false;
+        state.abortController = null;
+        document.getElementById("tracePulse").classList.remove("running");
+        btn.className = "btn btn-primary";
+        btn.textContent = "🤖 启动 AI 闭环调参";
+        document.getElementById("btnSimulate").disabled = false;
+        document.getElementById("btnCompare").disabled = false;
+        removePendingSpinner();
+      }
+    }
+
+    function removePendingSpinner() {
+      const existing = document.getElementById("pendingStepCard");
+      if (existing) existing.remove();
+    }
+
+    function handleAgentEvent(ev, liveBaselineMetrics) {
+      const type = ev.type;
+      removePendingSpinner();
+
+      if (type === "start") {
+        appendTraceCard(
+          "kind-start",
+          `启动闭环调参任务 · ${PROVIDER_LABELS[ev.provider] || ev.provider} / ${ev.model}`,
+          `<div style="color:var(--text-secondary);font-size:12px;">目标：${escHtml(ev.goal)}</div>`,
+          `run_id: ${escHtml(ev.run_id)} · max_steps=${ev.max_steps}`
+        );
+      } else if (type === "llm_request") {
+        const list = document.getElementById("traceList");
+        const card = document.createElement("div");
+        card.id = "pendingStepCard";
+        card.className = "trace-card kind-llm";
+        card.innerHTML = `<div class="trace-head"><span class="trace-title">⏳ Step ${ev.step} · 正在调用 ${escHtml(ev.provider)}/${escHtml(ev.model)} 推理电路参数...</span></div>`;
+        list.appendChild(card);
+        scrollTraceBottom();
+      } else if (type === "llm_response") {
+        let body = "";
+        if (ev.reasoning) {
+          body += `<details class="reasoning-box"><summary>查看模型思考过程 (Reasoning)</summary><pre>${escHtml(ev.reasoning)}</pre></details>`;
+        }
+        if (ev.text && ev.text.trim()) {
+          const preview = ev.text.length > 500 && (!ev.tool_calls || ev.tool_calls.length === 0)
+            ? ev.text.slice(0, 420) + "...（完整内容见「工程诊断报告」标签页）"
+            : ev.text;
+          body += `<div style="white-space:pre-wrap;color:#dce4f0;font-size:12px;">${escHtml(preview)}</div>`;
+        }
+        if (ev.tool_calls && ev.tool_calls.length > 0) {
+          const pills = ev.tool_calls
+            .map((tc) => `<span class="badge badge-cyan">⚡ ${escHtml(tc.name)}</span>`)
+            .join(" ");
+          body += `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;">${pills}</div>`;
+        }
+        const tok = ev.usage?.total_tokens ? `${ev.usage.total_tokens} tok` : "";
+        const meta = `${ev.latency_ms ?? 0} ms` + (tok ? ` · ${tok}` : "");
+        appendTraceCard("kind-llm", `Step ${ev.step} · 模型决策`, body, meta);
+      } else if (type === "tool_start") {
+        const list = document.getElementById("traceList");
+        const card = document.createElement("div");
+        card.id = "pendingStepCard";
+        card.className = "trace-card kind-tool";
+        card.innerHTML = `<div class="trace-head"><span class="trace-title">🔧 正在执行工具: <code>${escHtml(ev.tool)}</code>...</span></div>`;
+        list.appendChild(card);
+        scrollTraceBottom();
+      } else if (type === "tool_result") {
+        const r = ev.result || {};
+        let body = "";
+        let meta = "";
+
+        if (ev.tool === "update_components") {
+          const changes = r.changes || [];
+          if (changes.length > 0) {
+            body = `<div class="diff-pills">` + changes.map((c) => {
+              if (c.warning) return `<span class="badge badge-warn">${escHtml(c.warning)}</span>`;
+              return `<span class="diff-pill"><span class="comp-name">${escHtml(c.target)}</span> <span class="old-val">${escHtml(c.old)}</span> → <span class="new-val">${escHtml(c.new)}</span></span>`;
+            }).join("") + `</div>`;
+          } else {
+            body = `<span class="badge badge-warn">${escHtml(r.error || "无变更")}</span>`;
+          }
+          meta = ev.arguments?.snap_e_series ? `series: ${ev.arguments.snap_e_series}` : "";
+        } else if (ev.tool === "simulate_circuit") {
+          const m = r.metrics || {};
+          meta = `#${r.iteration || "?"} ${r.note || ""} · ${m.elapsed_ms ?? 0} ms`;
+          if (m.ok) {
+            body = renderMetricsStripHtml(m.primary || {});
+            if (r.plot_url) {
+              body += `<div style="margin-top:4px;"><a href="${escHtml(r.plot_url)}" target="_blank" style="color:var(--accent-cyan);font-size:11.5px;text-decoration:none;">🖼️ 查看该轮次静态 PNG 仿真图 ↗</a></div>`;
+            }
+            // Live-update KPIs as iterations progress!
+            if (!liveBaselineMetrics) {
+              liveBaselineMetrics = m;
+              state.baselineMetrics = m;
+              renderKPIs(m, null);
+            } else {
+              state.tunedMetrics = m;
+              renderKPIs(liveBaselineMetrics, m);
+            }
+          } else {
+            body = `<span class="badge badge-err">${escHtml((m.errors || []).join("; ") || "仿真失败")}</span>`;
+          }
+        } else if (ev.tool === "validate_netlist") {
+          const ok = r.valid;
+          body = `<span class="badge ${ok ? "badge-ok" : "badge-err"}">${ok ? "网表校验通过" : "网表存在错误"}</span> ` +
+            `<span style="font-size:11.5px;color:var(--text-secondary);">器件数: ${r.summary?.components?.length ?? 0}</span>`;
+        } else if (ev.tool === "match_e_series") {
+          body = `<span class="diff-pill">目标 <span>${escHtml(ev.arguments?.value)}</span> → <span class="new-val">${escHtml(r.spice_notation)}</span> (${escHtml(r.series)}, 误差 ${r.relative_error_pct}%)</span>`;
+        } else {
+          body = `<pre style="font-size:11px;color:var(--text-secondary);white-space:pre-wrap;">${escHtml(JSON.stringify(r).slice(0, 300))}</pre>`;
+        }
+
+        appendTraceCard("kind-tool", `工具结果 · ${ev.tool}`, body, meta);
+      } else if (type === "error") {
+        appendTraceCard("kind-error", "执行异常", `<div style="color:#fecdd3;">${escHtml(ev.error)}</div>`, "");
+      } else if (type === "done") {
+        state.iterations = ev.iterations || [];
+        state.finalNetlist = ev.final_netlist || "";
+        state.finalReport = ev.report_markdown || "";
+        state.overlayCurves = [];
+        state.mcEnvelope = null;
+
+        if (state.iterations.length > 0) {
+          const first = state.iterations[0];
+          const last = state.iterations[state.iterations.length - 1];
+          state.baselineMetrics = first.metrics;
+          state.baselineSeries = first.chart_series;
+          if (state.iterations.length > 1) {
+            state.tunedMetrics = last.metrics;
+            state.tunedSeries = last.chart_series;
+          } else {
+            state.tunedMetrics = null;
+            state.tunedSeries = null;
+          }
+          renderKPIs(state.baselineMetrics, state.tunedMetrics);
+          populateIterationSelect();
+          renderChart();
+        }
+
+        renderReportTab(ev);
+
+        const summaryMeta = `耗时 ${ev.elapsed_s}s · ${ev.total_simulations} 次仿真 · ${ev.total_tokens} tokens`;
+        document.getElementById("runMetaBadge").textContent = summaryMeta;
+        appendTraceCard(
+          "kind-done",
+          ev.ok ? "✅ AI 闭环调参完成" : "⚠️ 运行结束（未完整达标）",
+          `<div style="font-size:12px;color:#cbd5e1;">共执行 <strong>${ev.total_simulations}</strong> 次真实 ngspice 仿真，已生成完整诊断报告与优化网表。</div>`,
+          summaryMeta
+        );
+        showToast("AI 闭环调参完成！", ev.ok ? "ok" : "err");
+      }
+
+      return liveBaselineMetrics;
+    }
+
+    function appendTraceCard(kindClass, title, bodyHtml, metaText) {
+      const list = document.getElementById("traceList");
+      const card = document.createElement("div");
+      card.className = `trace-card ${kindClass}`;
+      card.innerHTML = `
+        <div class="trace-head">
+          <span class="trace-title">${title}</span>
+          <span class="trace-meta">${metaText || ""}</span>
+        </div>
+        ${bodyHtml ? `<div>${bodyHtml}</div>` : ""}
+      `;
+      list.appendChild(card);
+      state.traceCount += 1;
+      document.getElementById("traceCount").textContent = String(state.traceCount);
+      scrollTraceBottom();
+    }
+
+    function scrollTraceBottom() {
+      const pane = document.getElementById("pane-trace");
+      pane.scrollTop = pane.scrollHeight;
+    }
+
+    function renderMetricsStripHtml(p) {
+      const chips = [];
+      if (p.analysis === "ac") {
+        if (p.f_3db_hz !== null && p.f_3db_hz !== undefined) chips.push(["f_-3dB", formatFreq(p.f_3db_hz)]);
+        if (p.dc_gain_db !== undefined) chips.push(["DC Gain", `${p.dc_gain_db} dB`]);
+        if (p.peaking_db !== undefined) chips.push(["Peaking", `${p.peaking_db} dB`]);
+        if (p.phase_at_f3db_deg !== null && p.phase_at_f3db_deg !== undefined) chips.push(["Phase@-3dB", `${p.phase_at_f3db_deg}°`]);
+      } else if (p.analysis === "tran") {
+        if (p.v_steady_mean_v !== undefined) chips.push(["V_steady", `${p.v_steady_mean_v} V`]);
+        if (p.ripple_mv !== undefined) chips.push(["Ripple", `${p.ripple_mv} mV`]);
+        if (p.overshoot_pct !== undefined) chips.push(["Overshoot", `${p.overshoot_pct}%`]);
+        if (p.undershoot_pct !== undefined) chips.push(["Undershoot", `${p.undershoot_pct}%`]);
+      }
+      if (!chips.length) return `<span class="badge badge-muted">仿真已完成</span>`;
+      return `<div class="metrics-strip">` + chips.map(([k, v]) => `<span class="metric-chip"><span>${k}</span>${v}</span>`).join("") + `</div>`;
+    }
+
+    function populateIterationSelect() {
+      const sel = document.getElementById("iterSelect");
+      if (!state.iterations || state.iterations.length <= 1) {
+        sel.style.display = "none";
+        return;
+      }
+      sel.innerHTML = "";
+      const optFinal = document.createElement("option");
+      optFinal.value = "compare_final";
+      optFinal.textContent = `Baseline vs 最终 (#${state.iterations.length})`;
+      sel.appendChild(optFinal);
+
+      state.iterations.forEach((it, idx) => {
+        const opt = document.createElement("option");
+        opt.value = String(idx);
+        opt.textContent = `#${it.iteration} ${it.note || ""}`;
+        sel.appendChild(opt);
+      });
+      sel.style.display = "inline-block";
+    }
+
+    function onSelectIteration() {
+      const val = document.getElementById("iterSelect").value;
+      state.overlayCurves = [];
+      if (val === "compare_final") {
+        const first = state.iterations[0];
+        const last = state.iterations[state.iterations.length - 1];
+        state.baselineSeries = first.chart_series;
+        state.tunedSeries = last.chart_series;
+        renderKPIs(first.metrics, last.metrics);
+      } else {
+        const idx = parseInt(val, 10);
+        const it = state.iterations[idx];
+        const first = state.iterations[0];
+        state.baselineSeries = first.chart_series;
+        state.tunedSeries = idx === 0 ? null : it.chart_series;
+        renderKPIs(first.metrics, idx === 0 ? null : it.metrics);
+      }
+      renderChart();
+    }
+
+    // =========================================================================
+    // Multi-Model Comparison
+    // =========================================================================
+    async function runMultiModelCompare() {
+      const netlist = netlistEl.value.trim();
+      const goal = document.getElementById("goalInput").value.trim();
+      const selected = Array.from(document.querySelectorAll(".cmp-check:checked")).map((c) => c.value);
+      if (!netlist || !goal) {
+        showToast("请先准备网表和调优目标", "err");
+        return;
+      }
+      if (selected.length < 1) {
+        showToast("请至少勾选 1 个模型厂商进行对比", "err");
+        return;
+      }
+
+      const btn = document.getElementById("btnCompare");
+      btn.disabled = true;
+      btn.textContent = "⏳ 并行对比中...";
+      document.getElementById("btnAgent").disabled = true;
+      switchTab("compare");
+      document.getElementById("compareContent").innerHTML =
+        `<div class="trace-empty">正在并行驱动 <strong>${selected.map((p) => PROVIDER_LABELS[p]).join(" vs ")}</strong> 执行同电路真实 ngspice 闭环调参，请稍候...</div>`;
+
+      try {
+        const res = await fetch("/api/compare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            netlist,
+            goal,
+            providers: selected,
+            output_node: document.getElementById("outputNodeInput").value.trim() || "out",
+            input_node: document.getElementById("inputNodeInput").value.trim() || null,
+            e_series: document.getElementById("eSeriesSelect").value,
+            max_steps: parseInt(document.getElementById("maxStepsInput").value, 10) || 10,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "对比请求失败");
+
+        state.compareResults = data.results || [];
+        document.getElementById("compareCount").textContent = String(state.compareResults.length);
+        document.getElementById("btnOverlayCompare").disabled = state.compareResults.length === 0;
+        renderCompareTable();
+        overlayCompareCurves();
+        showToast("多模型同台对比完成！", "ok");
+      } catch (err) {
+        document.getElementById("compareContent").innerHTML =
+          `<div class="trace-empty" style="color:var(--accent-rose);">对比失败: ${escHtml(err.message)}</div>`;
+        showToast("对比失败: " + err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚖️ 多模型同台对比";
+        document.getElementById("btnAgent").disabled = false;
+      }
+    }
+
+    function renderCompareTable() {
+      const container = document.getElementById("compareContent");
+      const rows = state.compareResults;
+      if (!rows.length) return;
+
+      const samplePrimary = rows.find((r) => r.metrics?.primary)?.metrics?.primary || {};
+      const isTran = samplePrimary.analysis === "tran";
+
+      let html = `<table class="compare-table"><thead><tr>
+        <th>模型厂商</th>
+        <th>状态</th>
+        <th>${isTran ? "稳态电压 / 纹波" : "f_-3dB / 增益"}</th>
+        <th>${isTran ? "过冲 / 下冲" : "Peaking / 相位"}</th>
+        <th>仿真次数</th>
+        <th>Tokens</th>
+        <th>耗时</th>
+        <th>操作</th>
+      </tr></thead><tbody>`;
+
+      rows.forEach((r, idx) => {
+        const p = r.metrics?.primary || {};
+        const color = PROVIDER_COLORS[r.provider] || "#38bdf8";
+        let m1 = "--", m2 = "--";
+        if (r.ok && p.analysis === "ac") {
+          m1 = `${formatFreq(p.f_3db_hz)} / ${formatNum(p.dc_gain_db, 2, "dB")}`;
+          m2 = `${formatNum(p.peaking_db, 2, "dB")} / ${p.phase_at_f3db_deg != null ? p.phase_at_f3db_deg + "°" : "--"}`;
+        } else if (r.ok && p.analysis === "tran") {
+          m1 = `${formatNum(p.v_steady_mean_v, 3, "V")} / ${formatNum(p.ripple_mv, 2, "mV")}`;
+          m2 = `${formatNum(p.overshoot_pct, 2, "%")} / ${formatNum(p.undershoot_pct, 2, "%")}`;
+        } else if (r.error) {
+          m1 = `<span style="color:var(--accent-rose);">${escHtml(r.error.slice(0, 60))}</span>`;
+        }
+
+        html += `<tr>
+          <td>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span style="width:8px;height:8px;border-radius:50%;background:${color};display:inline-block;"></span>
+              <strong>${escHtml(PROVIDER_LABELS[r.provider] || r.provider)}</strong>
+            </div>
+            <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);">${escHtml(r.model)}</div>
+          </td>
+          <td><span class="badge ${r.ok ? "badge-ok" : "badge-err"}">${r.ok ? "成功" : "失败"}</span></td>
+          <td style="font-family:var(--font-mono);">${m1}</td>
+          <td style="font-family:var(--font-mono);">${m2}</td>
+          <td style="font-family:var(--font-mono);">${r.total_simulations}</td>
+          <td style="font-family:var(--font-mono);">${r.total_tokens}</td>
+          <td style="font-family:var(--font-mono);">${r.elapsed_s}s</td>
+          <td>
+            <div style="display:flex;gap:5px;">
+              <button type="button" class="btn btn-sm" data-cmp-action="report" data-cmp-idx="${idx}">报告</button>
+              <button type="button" class="btn btn-sm btn-primary" data-cmp-action="apply" data-cmp-idx="${idx}">应用网表</button>
+            </div>
+          </td>
+        </tr>`;
+      });
+
+      html += `</tbody></table>`;
+      container.innerHTML = html;
+    }
+
+    function overlayCompareCurves() {
+      const curves = [];
+      const firstWithBase = state.compareResults.find((r) => r.baseline_chart_series && r.baseline_chart_series.kind !== "none");
+      if (firstWithBase) {
+        curves.push({
+          label: "Baseline",
+          color: "#94a3b8",
+          dashed: true,
+          series: firstWithBase.baseline_chart_series,
+        });
+      }
+      for (const r of state.compareResults) {
+        if (r.ok && r.chart_series && r.chart_series.kind !== "none") {
+          curves.push({
+            label: `${PROVIDER_LABELS[r.provider] || r.provider} (${r.model})`,
+            color: PROVIDER_COLORS[r.provider] || "#38bdf8",
+            dashed: false,
+            series: r.chart_series,
+          });
+        }
+      }
+      if (curves.length > 0) {
+        state.overlayCurves = curves;
+        state.mcEnvelope = null;
+        document.getElementById("iterSelect").style.display = "none";
+        renderChart();
+      }
+    }
+
+    function inspectCompareItem(idx) {
+      const r = state.compareResults[idx];
+      if (!r) return;
+      state.finalNetlist = r.final_netlist || "";
+      state.finalReport = r.report_markdown || "";
+      renderReportTab(r);
+      if (r.baseline_metrics || r.metrics) {
+        renderKPIs(r.baseline_metrics || r.metrics, r.metrics);
+      }
+      switchTab("report");
+    }
+
+    function applyCompareNetlist(idx) {
+      const r = state.compareResults[idx];
+      if (!r || !r.final_netlist) return;
+      netlistEl.value = r.final_netlist;
+      updateLineNumbers();
+      refreshSweepTargets();
+      showToast(`已将 ${PROVIDER_LABELS[r.provider]} 优化后的网表写入编辑器`, "ok");
+    }
+
+    // =========================================================================
+    // Engineering Helpers: Netlist Parsing, EDA Sanitize, SciPy Optimize,
+    // Monte Carlo Yield, Parameter Sweep, BOM ECO Diff
+    // =========================================================================
+    function parseEngJs(raw) {
+      if (!raw) return NaN;
+      const s = String(raw).trim();
+      const m = s.match(/^([+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(meg|[fpnumkgt])?/i);
+      if (!m) return NaN;
+      const base = parseFloat(m[1]);
+      const suf = (m[2] || "").toLowerCase();
+      const mult = {
+        f: 1e-15, p: 1e-12, n: 1e-9, u: 1e-6, m: 1e-3,
+        k: 1e3, meg: 1e6, g: 1e9, t: 1e12, "": 1,
+      };
+      return base * (mult[suf] ?? 1);
+    }
+
+    function formatEngJs(val) {
+      if (!Number.isFinite(val) || val === 0) return "0";
+      const abs = Math.abs(val);
+      const units = [
+        [1e9, "g"], [1e6, "meg"], [1e3, "k"], [1, ""],
+        [1e-3, "m"], [1e-6, "u"], [1e-9, "n"], [1e-12, "p"], [1e-15, "f"],
+      ];
+      for (const [scale, u] of units) {
+        if (abs >= scale) {
+          const v = val / scale;
+          return Number(v.toPrecision(3)).toString() + u;
+        }
+      }
+      return val.toExponential(2);
+    }
+
+    function parseNetlistTunables(text) {
+      const items = [];
+      const seen = new Set();
+      const lines = (text || "").replace(/\r\n/g, "\n").split("\n");
+      let inSubckt = false;
+      for (let i = 1; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line || line.startsWith("*")) continue;
+        const low = line.toLowerCase();
+        if (low.startsWith(".subckt")) { inSubckt = true; continue; }
+        if (low.startsWith(".ends")) { inSubckt = false; continue; }
+        if (inSubckt) continue;
+        if (low.startsWith(".param")) {
+          const rest = line.slice(6);
+          const re = /([A-Za-z_]\w*)\s*=\s*([^\s]+)/g;
+          let pm;
+          while ((pm = re.exec(rest)) !== null) {
+            const key = pm[1];
+            if (!seen.has(key.toUpperCase())) {
+              seen.add(key.toUpperCase());
+              items.push({ name: key, value: pm[2], kind: "PARAM" });
+            }
+          }
+          continue;
+        }
+        if (line.startsWith(".")) continue;
+        const m = line.match(/^([RCL]\w*)\s+\S+\s+\S+\s+(\S+)/i);
+        if (m) {
+          const name = m[1];
+          const val = m[2];
+          if (!seen.has(name.toUpperCase())) {
+            seen.add(name.toUpperCase());
+            items.push({ name, value: val, kind: name[0].toUpperCase() });
+          }
+        }
+      }
+      return items;
+    }
+
+    function refreshSweepTargets(preferredName = null) {
+      const sel = document.getElementById("sweepTarget");
+      if (!sel) return;
+      const prev = preferredName || sel.value;
+      const items = parseNetlistTunables(netlistEl.value);
+      sel.innerHTML = "";
+      if (!items.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "(无 R/C/L)";
+        sel.appendChild(opt);
+        return;
+      }
+      let matched = false;
+      for (const it of items) {
+        const opt = document.createElement("option");
+        opt.value = it.name;
+        opt.dataset.val = it.value;
+        opt.textContent = `${it.name} (${it.value})`;
+        if (prev && it.name.toLowerCase() === prev.toLowerCase()) {
+          opt.selected = true;
+          matched = true;
+        }
+        sel.appendChild(opt);
+      }
+      if (!matched && sel.options.length > 0) {
+        sel.options[0].selected = true;
+      }
+    }
+
+    function autoFillSweepRangeForSelected() {
+      const sel = document.getElementById("sweepTarget");
+      const opt = sel.options[sel.selectedIndex];
+      if (!opt || !opt.dataset.val) return;
+      const nom = parseEngJs(opt.dataset.val);
+      if (Number.isFinite(nom) && nom > 0) {
+        document.getElementById("sweepStart").value = formatEngJs(nom * 0.2);
+        document.getElementById("sweepStop").value = formatEngJs(nom * 5.0);
+      }
+    }
+
+    async function runEdaSanitize() {
+      const raw = netlistEl.value;
+      if (!raw || !raw.trim()) {
+        showToast("网表为空，请先粘贴 EDA 网表", "err");
+        return;
+      }
+      const btn = document.getElementById("btnSanitizeEda");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/eda/sanitize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            raw_netlist: raw,
+            default_analysis: ".ac dec 50 1 1meg",
+            inject_ac_if_missing: true,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "EDA 网表清洗失败");
+
+        netlistEl.value = data.cleaned_netlist;
+        updateLineNumbers();
+        refreshSweepTargets();
+
+        const banner = document.getElementById("sanitizeBanner");
+        const titleEl = document.getElementById("sanitizeTitle");
+        const listEl = document.getElementById("sanitizeNotesList");
+        const notes = data.notes || [];
+        if (notes.length > 0) {
+          titleEl.textContent = `🧹 EDA 网表清洗完成（修复 ${notes.length} 项）`;
+          listEl.innerHTML = notes.map((n) => `<li>${escHtml(n)}</li>`).join("");
+        } else {
+          titleEl.textContent = "🧹 网表检查通过";
+          listEl.innerHTML = "<li>当前网表已符合标准 ngspice 语法，无需额外清洗。</li>";
+        }
+        banner.classList.add("visible");
+        showToast(notes.length ? `已清洗 ${notes.length} 项 EDA 网表兼容性问题` : "网表已标准化", "ok");
+      } catch (err) {
+        showToast("清洗失败: " + err.message, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function parseOptParamsInput(raw) {
+      const parts = (raw || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const list = [];
+      for (const part of parts) {
+        if (part.includes(":")) {
+          const [namePart, rangePart] = part.split(":");
+          const name = namePart.trim();
+          const bounds = (rangePart || "").split(/\.\.|~|-/).map((x) => x.trim()).filter(Boolean);
+          if (name) {
+            const entry = { name };
+            if (bounds.length >= 2) {
+              entry.min = bounds[0];
+              entry.max = bounds[1];
+            }
+            list.push(entry);
+          }
+        } else {
+          list.push({ name: part });
+        }
+      }
+      return list;
+    }
+
+    async function runSciPyOptimize() {
+      const netlist = netlistEl.value.trim();
+      if (!netlist) {
+        showToast("请先输入 SPICE 网表", "err");
+        return;
+      }
+
+      let tunableParams = parseOptParamsInput(document.getElementById("optParamsInput").value);
+      if (!tunableParams.length) {
+        const detected = parseNetlistTunables(netlist).slice(0, 2);
+        tunableParams = detected.map((d) => ({ name: d.name }));
+      }
+      if (!tunableParams.length) {
+        showToast("未识别到可调 R/C/L 器件，请在“自定义目标”中指定器件名", "err");
+        return;
+      }
+
+      const mainMetric = document.getElementById("optMetricSelect").value;
+      const mainMode = document.getElementById("optTargetMode").value;
+      const mainVal = parseFloat(document.getElementById("optTargetVal").value);
+      if (Number.isNaN(mainVal)) {
+        showToast("请填写有效的主优化目标数值", "err");
+        document.getElementById("optQuickPanel").classList.add("open");
+        return;
+      }
+
+      const objectives = {};
+      objectives[mainMetric] = { [mainMode]: mainVal, weight: 2.0 };
+
+      const subMetric = document.getElementById("optSubMetricSelect").value;
+      const subValRaw = document.getElementById("optSubVal").value.trim();
+      if (subMetric && subValRaw !== "") {
+        const subVal = parseFloat(subValRaw);
+        if (!Number.isNaN(subVal)) {
+          const subRuleKey = subMetric === "v_steady_mean_v" ? "target" : "max";
+          objectives[subMetric] = { ...(objectives[subMetric] || {}), [subRuleKey]: subVal, weight: 2.0 };
+        }
+      }
+
+      const btn = document.getElementById("btnSciPyOpt");
+      btn.disabled = true;
+      btn.textContent = "⏳ SciPy 寻优求解中...";
+      document.getElementById("btnSimulate").disabled = true;
+
+      try {
+        const res = await fetch("/api/optimize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            netlist,
+            tunable_params: tunableParams,
+            objectives,
+            output_node: document.getElementById("outputNodeInput").value.trim() || "out",
+            input_node: document.getElementById("inputNodeInput").value.trim() || null,
+            snap_e_series: document.getElementById("eSeriesSelect").value || "E24",
+            max_evals: parseInt(document.getElementById("optMaxEvals").value, 10) || 35,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "SciPy 寻优请求失败");
+        if (!data.ok) throw new Error(data.error || "SciPy 寻优失败");
+
+        state.lastOptNetlist = data.final_netlist || "";
+        state.finalNetlist = data.final_netlist || "";
+        state.overlayCurves = [];
+        state.mcEnvelope = null;
+        state.baselineSeries = data.baseline_chart;
+        state.tunedSeries = data.final_chart;
+        state.baselineMetrics = { ok: true, primary: data.baseline_metrics || {} };
+        state.tunedMetrics = { ok: true, primary: data.final_metrics || {} };
+        document.getElementById("iterSelect").style.display = "none";
+
+        renderKPIs(state.baselineMetrics, state.tunedMetrics);
+        renderChart();
+
+        const bar = document.getElementById("optResultBar");
+        document.getElementById("optResultTitle").textContent = `⚡ SciPy 寻优完成 (${data.snap_e_series})`;
+        document.getElementById("optResultMeta").textContent =
+          `Loss ${data.baseline_loss} → ${data.final_loss} · ${data.evaluations} evals`;
+
+        const changes = data.changes || [];
+        document.getElementById("optDiffPills").innerHTML = changes.length
+          ? changes.map((c) => `<span class="diff-pill"><span class="comp-name">${escHtml(c.target)}</span> <span class="old-val">${escHtml(c.old)}</span> → <span class="new-val">${escHtml(c.new)}</span></span>`).join("")
+          : `<span class="badge badge-muted">参数已是当前最优</span>`;
+
+        bar.classList.add("visible");
+        showToast(`SciPy 寻优完成！Loss: ${data.baseline_loss} → ${data.final_loss}`, "ok");
+      } catch (err) {
+        showToast("SciPy 寻优异常: " + err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "⚡ SciPy 自动寻优";
+        document.getElementById("btnSimulate").disabled = false;
+      }
+    }
+
+    function applyOptimizedNetlist() {
+      if (!state.lastOptNetlist) return;
+      netlistEl.value = state.lastOptNetlist;
+      updateLineNumbers();
+      refreshSweepTargets();
+      showToast("已将 SciPy 寻优网表应用至编辑器", "ok");
+    }
+
+    // ---- Monte Carlo Yield Analysis ----
+    async function runMonteCarloAnalysis() {
+      const netlist = netlistEl.value.trim();
+      if (!netlist) {
+        showToast("请先输入 SPICE 网表", "err");
+        return;
+      }
+      const btn = document.getElementById("btnRunMc");
+      btn.disabled = true;
+      btn.textContent = "⏳ 蒙特卡洛采样中...";
+
+      const specMetric = document.getElementById("mcSpecMetric").value;
+      const minRaw = document.getElementById("mcSpecMin").value.trim();
+      const maxRaw = document.getElementById("mcSpecMax").value.trim();
+      let specBounds = null;
+      if (specMetric && (minRaw !== "" || maxRaw !== "")) {
+        const rule = {};
+        if (minRaw !== "" && !Number.isNaN(parseFloat(minRaw))) rule.min = parseFloat(minRaw);
+        if (maxRaw !== "" && !Number.isNaN(parseFloat(maxRaw))) rule.max = parseFloat(maxRaw);
+        if (Object.keys(rule).length > 0) {
+          specBounds = { [specMetric]: rule };
+        }
+      }
+
+      try {
+        const res = await fetch("/api/monte-carlo", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            netlist,
+            output_node: document.getElementById("outputNodeInput").value.trim() || "out",
+            input_node: document.getElementById("inputNodeInput").value.trim() || null,
+            trials: parseInt(document.getElementById("mcTrials").value, 10) || 20,
+            r_tol_pct: parseFloat(document.getElementById("mcRTol").value) || 0,
+            c_tol_pct: parseFloat(document.getElementById("mcCTol").value) || 0,
+            l_tol_pct: parseFloat(document.getElementById("mcLTol").value) || 0,
+            distribution: document.getElementById("mcDist").value || "gaussian",
+            spec_bounds: specBounds,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "蒙特卡洛分析请求失败");
+        if (!data.ok) throw new Error(data.error || "蒙特卡洛分析失败");
+
+        state.mcResult = data;
+        const statKeys = Object.keys(data.stats || {});
+        state.mcSelectedMetric = (specMetric && data.stats?.[specMetric]) ? specMetric : (statKeys[0] || null);
+        state.mcEnvelope = (data.envelope && data.envelope.kind !== "none") ? data.envelope : null;
+
+        if (state.mcEnvelope) {
+          // Ensure nominal baseline curve is shown under/over the MC envelope
+          state.overlayCurves = [];
+          state.tunedSeries = null;
+          if (!state.baselineSeries || state.baselineSeries.kind !== state.mcEnvelope.kind) {
+            if (state.mcEnvelope.kind === "ac") {
+              state.baselineSeries = {
+                kind: "ac",
+                output_node: state.mcEnvelope.output_node || "out",
+                frequency_hz: state.mcEnvelope.x,
+                magnitude_db: state.mcEnvelope.nominal_y,
+                phase_deg: state.mcEnvelope.x.map(() => 0),
+              };
+            } else if (state.mcEnvelope.kind === "tran") {
+              state.baselineSeries = {
+                kind: "tran",
+                output_node: state.mcEnvelope.output_node || "out",
+                time_s: state.mcEnvelope.x,
+                voltage_v: state.mcEnvelope.nominal_y,
+              };
+            }
+          }
+          renderChart();
+        }
+
+        renderMonteCarloResults();
+        showToast(`蒙特卡洛完成 (${data.trials} 次采样) · 良率 ${data.yield_pct}%`, "ok");
+      } catch (err) {
+        document.getElementById("mcContent").innerHTML =
+          `<div class="trace-empty" style="color:var(--accent-rose);">蒙特卡洛分析失败: ${escHtml(err.message)}</div>`;
+        showToast("蒙特卡洛失败: " + err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "🎲 运行蒙特卡洛";
+      }
+    }
+
+    function renderMonteCarloResults() {
+      const container = document.getElementById("mcContent");
+      const data = state.mcResult;
+      if (!data || !data.ok) return;
+
+      const yieldVal = data.yield_pct ?? 0;
+      const yieldCls = yieldVal >= 95 ? "good" : (yieldVal >= 80 ? "warn" : "bad");
+
+      const statsEntries = Object.entries(data.stats || {});
+      const activeKey = state.mcSelectedMetric && data.stats?.[state.mcSelectedMetric]
+        ? state.mcSelectedMetric
+        : (statsEntries[0]?.[0] || null);
+      const activeStat = activeKey ? data.stats[activeKey] : null;
+
+      // Pick primary Cpk from active stat or first stat with non-null Cpk
+      let cpkVal = activeStat?.cpk;
+      if (cpkVal == null) {
+        const found = statsEntries.find(([, s]) => s.cpk != null);
+        cpkVal = found ? found[1].cpk : null;
+      }
+      const cpkCls = cpkVal == null ? "info" : (cpkVal >= 1.33 ? "good" : (cpkVal >= 1.0 ? "warn" : "bad"));
+
+      // Build mini histogram HTML
+      let histHtml = `<div style="color:var(--text-muted);font-size:11.5px;margin:auto;">无直方图数据</div>`;
+      if (activeStat && activeStat.histogram && activeStat.histogram.counts?.length) {
+        const counts = activeStat.histogram.counts;
+        const edges = activeStat.histogram.edges || [];
+        const maxC = Math.max(1, ...counts);
+        const bars = counts.map((c, idx) => {
+          const pct = Math.max(3, Math.round((c / maxC) * 100));
+          const lo = edges[idx] != null ? edges[idx] : "";
+          const hi = edges[idx + 1] != null ? edges[idx + 1] : "";
+          return `<div class="mc-bar-col" title="${escHtml(activeKey)}: [${lo}, ${hi}] → ${c} 次">
+            <span class="mc-bar-count">${c > 0 ? c : ""}</span>
+            <div class="mc-bar-fill" style="height:${pct}%;"></div>
+          </div>`;
+        }).join("");
+        const leftEdge = edges[0] != null ? edges[0] : activeStat.min;
+        const rightEdge = edges[edges.length - 1] != null ? edges[edges.length - 1] : activeStat.max;
+        histHtml = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:11px;color:var(--text-secondary);">分布直方图 · <code>${escHtml(activeKey)}</code> (μ=${activeStat.mean}, σ=${activeStat.std})</span>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              ${statsEntries.slice(0, 6).map(([k]) => `<button type="button" class="btn btn-sm ${k === activeKey ? "btn-primary" : ""}" data-mc-metric="${escHtml(k)}" style="padding:1px 6px;font-size:10.5px;">${escHtml(k)}</button>`).join("")}
+            </div>
+          </div>
+          <div class="mc-hist-bars">${bars}</div>
+          <div class="mc-hist-axis">
+            <span>Min: ${leftEdge}</span>
+            <span>P5: ${activeStat.p5} · Nominal: ${activeStat.nominal ?? "--"} · P95: ${activeStat.p95}</span>
+            <span>Max: ${rightEdge}</span>
+          </div>
+        `;
+      }
+
+      const tableRows = statsEntries.map(([k, s]) => `<tr>
+        <td><code>${escHtml(k)}</code></td>
+        <td style="font-family:var(--font-mono);">${s.nominal ?? "--"}</td>
+        <td style="font-family:var(--font-mono);">${s.mean}</td>
+        <td style="font-family:var(--font-mono);">${s.std}</td>
+        <td style="font-family:var(--font-mono);">${s.p5}</td>
+        <td style="font-family:var(--font-mono);">${s.p95}</td>
+        <td style="font-family:var(--font-mono);">${s.min} ~ ${s.max}</td>
+        <td style="font-family:var(--font-mono);">${s.cpk != null ? `<span class="badge ${s.cpk >= 1.33 ? "badge-ok" : (s.cpk >= 1.0 ? "badge-warn" : "badge-err")}">${s.cpk}</span>` : "--"}</td>
+      </tr>`).join("");
+
+      container.innerHTML = `
+        <div class="mc-summary-row">
+          <div class="mc-hero-card">
+            <div class="mc-hero-label">量产良率 Yield</div>
+            <div class="mc-hero-val ${yieldCls}">${yieldVal}%</div>
+            <div style="font-size:10.5px;color:var(--text-muted);">${data.passed}/${data.trials} 通过 · 收敛 ${data.converged}</div>
+          </div>
+          <div class="mc-hero-card">
+            <div class="mc-hero-label">制程能力 Cpk</div>
+            <div class="mc-hero-val ${cpkCls}">${cpkVal != null ? cpkVal : "N/A"}</div>
+            <div style="font-size:10.5px;color:var(--text-muted);">${cpkVal != null ? (cpkVal >= 1.33 ? "优秀 (≥1.33)" : (cpkVal >= 1.0 ? "临界 (1.0~1.33)" : "偏低 (<1.0)")) : "填写 Spec Min/Max 计算"}</div>
+          </div>
+          <div class="mc-hist-card">${histHtml}</div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <div style="font-size:11px;color:var(--text-secondary);">
+            扰动器件: ${(data.perturbed_components || []).map((c) => `<code>${escHtml(c)}</code>`).join(" ")}
+            · R±${data.tolerances?.R_pct}% / C±${data.tolerances?.C_pct}% / L±${data.tolerances?.L_pct}%
+          </div>
+          <span class="badge badge-cyan">画布已叠加 Min/Max 容差包络带</span>
+        </div>
+        <div style="overflow-x:auto;margin-top:8px;">
+          <table class="compare-table">
+            <thead><tr>
+              <th>指标</th><th>标称 Nominal</th><th>均值 Mean</th><th>标准差 Std</th><th>P5</th><th>P95</th><th>Min ~ Max</th><th>Cpk</th>
+            </tr></thead>
+            <tbody>${tableRows}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    // ---- Parameter Sweep ----
+    async function runParameterSweepAnalysis() {
+      const netlist = netlistEl.value.trim();
+      const target = document.getElementById("sweepTarget").value.trim();
+      if (!netlist || !target) {
+        showToast("请选择要扫描的器件或参数", "err");
+        return;
+      }
+
+      const rawValues = document.getElementById("sweepValues").value.trim();
+      const values = rawValues ? rawValues.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean) : null;
+      const start = document.getElementById("sweepStart").value.trim() || null;
+      const stop = document.getElementById("sweepStop").value.trim() || null;
+      if (!values && (!start || !stop)) {
+        autoFillSweepRangeForSelected();
+      }
+
+      const btn = document.getElementById("btnRunSweep");
+      btn.disabled = true;
+      btn.textContent = "⏳ 扫描计算中...";
+
+      try {
+        const res = await fetch("/api/sweep", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            netlist,
+            target,
+            values,
+            start: values ? null : (document.getElementById("sweepStart").value.trim() || null),
+            stop: values ? null : (document.getElementById("sweepStop").value.trim() || null),
+            steps: parseInt(document.getElementById("sweepSteps").value, 10) || 6,
+            scale: document.getElementById("sweepScale").value || "log",
+            output_node: document.getElementById("outputNodeInput").value.trim() || "out",
+            input_node: document.getElementById("inputNodeInput").value.trim() || null,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "参数扫描请求失败");
+        if (!data.ok) throw new Error(data.error || "参数扫描失败");
+
+        state.sweepResult = data;
+        state.mcEnvelope = null;
+
+        // Overlay multi-color sweep curve family on main Canvas
+        const curves = [];
+        (data.points || []).forEach((pt, idx) => {
+          if (pt.ok && pt.chart_series && pt.chart_series.kind && pt.chart_series.kind !== "none") {
+            curves.push({
+              label: `${data.target}=${pt.value}`,
+              color: SWEEP_PALETTE[idx % SWEEP_PALETTE.length],
+              dashed: false,
+              series: pt.chart_series,
+            });
+          }
+        });
+        if (curves.length > 0) {
+          state.overlayCurves = curves;
+          document.getElementById("iterSelect").style.display = "none";
+          renderChart();
+        }
+
+        renderSweepResults();
+        showToast(`参数扫描完成 (${data.target} · ${data.count} 组曲线已叠加)`, "ok");
+      } catch (err) {
+        document.getElementById("sweepContent").innerHTML =
+          `<div class="trace-empty" style="color:var(--accent-rose);">参数扫描失败: ${escHtml(err.message)}</div>`;
+        showToast("参数扫描失败: " + err.message, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "📈 运行扫描";
+      }
+    }
+
+    function renderSweepResults() {
+      const container = document.getElementById("sweepContent");
+      const data = state.sweepResult;
+      if (!data || !data.points?.length) return;
+
+      const sensEntries = Object.entries(data.normalized_sensitivity || {})
+        .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
+
+      const sensHtml = sensEntries.length
+        ? `<div style="display:flex;flex-direction:column;gap:5px;margin-bottom:9px;">
+            <div style="font-size:11px;color:var(--text-secondary);">归一化灵敏度 <code>S = (Δmetric/metric) / (Δ${escHtml(data.target)}/${escHtml(data.target)})</code></div>
+            <div class="sens-pills">
+              ${sensEntries.map(([k, v]) => {
+                const cls = v > 0.05 ? "pos" : (v < -0.05 ? "neg" : "neu");
+                const sign = v > 0 ? "+" : "";
+                return `<span class="sens-pill"><span>d(${escHtml(k)})/d(${escHtml(data.target)})</span><span class="s-val ${cls}">${sign}${v}</span></span>`;
+              }).join("")}
+            </div>
+          </div>`
+        : "";
+
+      const firstOk = data.points.find((p) => p.ok && p.primary);
+      const isTran = firstOk?.primary?.analysis === "tran";
+
+      const rowsHtml = data.points.map((pt, idx) => {
+        const p = pt.primary || {};
+        const color = SWEEP_PALETTE[idx % SWEEP_PALETTE.length];
+        let cols = "";
+        if (pt.ok && !isTran) {
+          cols = `
+            <td style="font-family:var(--font-mono);">${formatFreq(p.f_3db_hz)}</td>
+            <td style="font-family:var(--font-mono);">${formatNum(p.dc_gain_db, 2, "dB")}</td>
+            <td style="font-family:var(--font-mono);">${formatNum(p.peaking_db, 2, "dB")}</td>
+            <td style="font-family:var(--font-mono);">${p.phase_at_f3db_deg != null ? p.phase_at_f3db_deg + "°" : "--"}</td>
+          `;
+        } else if (pt.ok && isTran) {
+          cols = `
+            <td style="font-family:var(--font-mono);">${formatNum(p.v_steady_mean_v, 3, "V")}</td>
+            <td style="font-family:var(--font-mono);">${formatNum(p.ripple_mv, 2, "mV")}</td>
+            <td style="font-family:var(--font-mono);">${formatNum(p.overshoot_pct, 2, "%")}</td>
+            <td style="font-family:var(--font-mono);">${formatNum(p.undershoot_pct, 2, "%")}</td>
+          `;
+        } else {
+          cols = `<td colspan="4" style="color:var(--accent-rose);">${escHtml((pt.errors || ["仿真失败"]).join("; "))}</td>`;
+        }
+
+        return `<tr>
+          <td style="font-family:var(--font-mono);">
+            <span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${color};margin-right:6px;"></span>
+            <strong>${escHtml(data.target)} = ${escHtml(pt.value)}</strong>
+          </td>
+          <td><span class="badge ${pt.ok ? "badge-ok" : "badge-err"}">${pt.ok ? "收敛" : "失败"}</span></td>
+          ${cols}
+        </tr>`;
+      }).join("");
+
+      container.innerHTML = `
+        ${sensHtml}
+        <div style="overflow-x:auto;">
+          <table class="compare-table">
+            <thead><tr>
+              <th>扫描点 (${escHtml(data.target)})</th>
+              <th>状态</th>
+              <th>${isTran ? "稳态电压" : "f_-3dB"}</th>
+              <th>${isTran ? "输出纹波" : "DC Gain"}</th>
+              <th>${isTran ? "过冲" : "Peaking"}</th>
+              <th>${isTran ? "下冲" : "相位@-3dB"}</th>
+            </tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    // ---- BOM Engineering Change Order (ECO) Diff ----
+    async function refreshBomDiff(silent = false) {
+      const currentText = netlistEl.value.trim();
+      const baseText = (state.initialNetlist || "").trim() || currentText;
+      if (!baseText || !currentText) return;
+
+      let targetText = currentText;
+      let compareLabel = "基线 → 编辑器当前网表";
+      if (currentText === baseText && state.finalNetlist && state.finalNetlist.trim() && state.finalNetlist.trim() !== baseText) {
+        targetText = state.finalNetlist.trim();
+        compareLabel = "基线 → 最新优化网表";
+      }
+
+      const seriesSel = document.getElementById("eSeriesSelect").value;
+      const series = (seriesSel && seriesSel !== "none") ? seriesSel : "E24";
+
+      try {
+        const res = await fetch("/api/bom-diff", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            initial_netlist: baseText,
+            final_netlist: targetText,
+            series,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "BOM 对比失败");
+
+        state.bomResult = data;
+        const badge = document.getElementById("bomStatusBadge");
+        badge.className = data.modified_count > 0 ? "badge badge-cyan" : "badge badge-muted";
+        badge.textContent = `${compareLabel} · ${data.modified_count}/${data.total_components} 项变更 (${data.series})`;
+
+        document.getElementById("btnCopyBomMd").disabled = !data.markdown;
+        document.getElementById("btnDownloadBomCsv").disabled = !data.csv;
+
+        renderBomDiffTable(data);
+        if (!silent) showToast(`BOM 变更单已刷新 (${data.modified_count} 项变更)`, "ok");
+      } catch (err) {
+        if (!silent) showToast("BOM 对比异常: " + err.message, "err");
+      }
+    }
+
+    function renderBomDiffTable(data) {
+      const container = document.getElementById("bomContent");
+      const rows = data.rows || [];
+      if (!rows.length) {
+        container.innerHTML = `<div class="trace-empty">网表中未检测到元器件。</div>`;
+        return;
+      }
+
+      const statusMeta = {
+        MODIFIED: { cls: "badge-cyan", rowCls: "bom-row-modified", label: "已修改" },
+        ADDED: { cls: "badge-ok", rowCls: "bom-row-added", label: "新增" },
+        REMOVED: { cls: "badge-err", rowCls: "bom-row-removed", label: "移除" },
+        UNCHANGED: { cls: "badge-muted", rowCls: "bom-row-unchanged", label: "未变更" },
+      };
+
+      const bodyHtml = rows.map((r) => {
+        const sm = statusMeta[r.status] || statusMeta.UNCHANGED;
+        const deltaStr = r.delta_pct != null ? `${r.delta_pct > 0 ? "+" : ""}${r.delta_pct.toFixed(1)}%` : "-";
+        const deltaColor = r.delta_pct == null ? "var(--text-muted)" : (r.delta_pct > 0 ? "var(--accent-emerald)" : (r.delta_pct < 0 ? "var(--accent-amber)" : "var(--text-muted)"));
+        return `<tr class="${sm.rowCls}">
+          <td style="font-family:var(--font-mono);font-weight:600;color:#f1f5f9;">${escHtml(r.designator)}</td>
+          <td><span class="badge ${sm.cls}">${sm.label}</span></td>
+          <td style="font-family:var(--font-mono);">${escHtml(r.old_value)}</td>
+          <td style="font-family:var(--font-mono);font-weight:${r.changed ? "600" : "400"};color:${r.changed ? "var(--accent-emerald)" : "inherit"};">${escHtml(r.new_value)}</td>
+          <td style="font-family:var(--font-mono);color:${deltaColor};">${deltaStr}</td>
+          <td style="font-family:var(--font-mono);color:var(--accent-cyan);">${escHtml(r.recommended_e_series)}</td>
+          <td style="font-size:11.5px;">${escHtml(r.procurement_note)}</td>
+        </tr>`;
+      }).join("");
+
+      container.innerHTML = `
+        <div style="overflow-x:auto;">
+          <table class="compare-table">
+            <thead><tr>
+              <th>位号</th>
+              <th>状态</th>
+              <th>原值</th>
+              <th>新值</th>
+              <th>变化%</th>
+              <th>${escHtml(data.series || "E24")}推荐</th>
+              <th>采购规格</th>
+            </tr></thead>
+            <tbody>${bodyHtml}</tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    async function copyBomMarkdown() {
+      if (!state.bomResult?.markdown) return;
+      try {
+        await navigator.clipboard.writeText(state.bomResult.markdown);
+        showToast("已复制 BOM 变更单 Markdown 到剪贴板", "ok");
+      } catch {
+        showToast("剪贴板访问受限，请使用“下载 CSV”", "err");
+      }
+    }
+
+    function downloadBomCsv() {
+      if (!state.bomResult?.csv) return;
+      const bomUtf8 = "\uFEFF" + state.bomResult.csv;
+      const blob = new Blob([bomUtf8], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${state.currentExample?.name || "spicepilot"}_bom_eco.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast("已导出 BOM ECO CSV 文件", "ok");
+    }
+
+    // =========================================================================
+    // Report Tab & Markdown Renderer (Zero Dependencies)
+    // =========================================================================
+    function renderReportTab(ev) {
+      const md = ev.report_markdown || "";
+      document.getElementById("reportContent").innerHTML = md ? renderMarkdown(md) : `<div class="trace-empty">无报告内容</div>`;
+      const provBadge = document.getElementById("reportProviderBadge");
+      provBadge.className = "badge badge-cyan";
+      provBadge.textContent = `${PROVIDER_LABELS[ev.provider] || ev.provider} / ${ev.model}`;
+
+      const hasNet = Boolean(state.finalNetlist && state.finalNetlist.trim());
+      document.getElementById("btnCopyNetlist").disabled = !hasNet;
+      document.getElementById("btnApplyNetlist").disabled = !hasNet;
+      document.getElementById("btnDownloadNetlist").disabled = !hasNet;
+
+      const plotBox = document.getElementById("reportPlotLinks");
+      const plots = (ev.iterations || []).filter((it) => it.plot_url);
+      if (plots.length > 0) {
+        plotBox.style.display = "flex";
+        plotBox.innerHTML = plots.map((it) =>
+          `<a class="btn btn-sm" style="text-decoration:none;" href="${escHtml(it.plot_url)}" target="_blank">🖼️ #${it.iteration} ${escHtml(it.note || "plot")}.png</a>`
+        ).join("");
+      } else {
+        plotBox.style.display = "none";
+      }
+    }
+
+    function renderMarkdown(md) {
+      const lines = md.replace(/\r\n/g, "\n").split("\n");
+      let html = "";
+      let inCode = false;
+      let codeBuf = [];
+      let inList = false;
+      let listTag = "ul";
+      let inTable = false;
+      let tableRows = [];
+
+      const flushList = () => {
+        if (inList) { html += `</${listTag}>`; inList = false; }
+      };
+      const flushTable = () => {
+        if (!inTable) return;
+        let t = "<table>";
+        tableRows.forEach((row, i) => {
+          if (i === 1 && row.every((c) => /^:?-+:?$/.test(c.trim()))) return;
+          const tag = i === 0 ? "th" : "td";
+          t += "<tr>" + row.map((c) => `<${tag}>${inlineMd(c.trim())}</${tag}>`).join("") + "</tr>";
+        });
+        t += "</table>";
+        html += t;
+        inTable = false;
+        tableRows = [];
+      };
+      const inlineMd = (s) => {
+        let out = escHtml(s);
+        out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+        out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+        return out;
+      };
+
+      for (const line of lines) {
+        if (line.trim().startsWith("```")) {
+          flushList();
+          flushTable();
+          if (!inCode) {
+            inCode = true;
+            codeBuf = [];
+          } else {
+            html += `<pre><code>${escHtml(codeBuf.join("\n"))}</code></pre>`;
+            inCode = false;
+          }
+          continue;
+        }
+        if (inCode) {
+          codeBuf.push(line);
+          continue;
+        }
+
+        const trimmed = line.trim();
+        if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+          flushList();
+          inTable = true;
+          tableRows.push(trimmed.slice(1, -1).split("|"));
+          continue;
+        } else {
+          flushTable();
+        }
+
+        if (!trimmed) {
+          flushList();
+          continue;
+        }
+        if (/^---+$/.test(trimmed)) {
+          flushList();
+          html += "<hr />";
+          continue;
+        }
+        const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+        if (hMatch) {
+          flushList();
+          const lvl = hMatch[1].length;
+          html += `<h${lvl}>${inlineMd(hMatch[2])}</h${lvl}>`;
+          continue;
+        }
+        if (trimmed.startsWith("> ")) {
+          flushList();
+          html += `<blockquote>${inlineMd(trimmed.slice(2))}</blockquote>`;
+          continue;
+        }
+        const ulMatch = trimmed.match(/^[-*]\s+(.*)$/);
+        if (ulMatch) {
+          if (!inList || listTag !== "ul") { flushList(); html += "<ul>"; inList = true; listTag = "ul"; }
+          html += `<li>${inlineMd(ulMatch[1])}</li>`;
+          continue;
+        }
+        const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+        if (olMatch) {
+          if (!inList || listTag !== "ol") { flushList(); html += "<ol>"; inList = true; listTag = "ol"; }
+          html += `<li>${inlineMd(olMatch[1])}</li>`;
+          continue;
+        }
+        flushList();
+        html += `<p>${inlineMd(trimmed)}</p>`;
+      }
+      flushList();
+      flushTable();
+      if (inCode) html += `<pre><code>${escHtml(codeBuf.join("\n"))}</code></pre>`;
+      return html;
+    }
+
+    async function copyFinalNetlist() {
+      if (!state.finalNetlist) return;
+      try {
+        await navigator.clipboard.writeText(state.finalNetlist);
+        showToast("已复制最终优化网表到剪贴板", "ok");
+      } catch {
+        showToast("剪贴板访问受限，请直接点击“写回左侧编辑器”", "err");
+      }
+    }
+
+    function applyFinalNetlist() {
+      if (!state.finalNetlist) return;
+      netlistEl.value = state.finalNetlist;
+      updateLineNumbers();
+      refreshSweepTargets();
+      showToast("已将最终优化网表写回左侧编辑器", "ok");
+    }
+
+    function downloadFinalNetlist() {
+      if (!state.finalNetlist) return;
+      const blob = new Blob([state.finalNetlist], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${state.currentExample?.name || "spicepilot"}_tuned.cir`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    // =========================================================================
+    // Tab Switching
+    // =========================================================================
+    function switchTab(tab) {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+      document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tab}`));
+      if (tab === "bom") {
+        refreshBomDiff(true);
+      } else if (tab === "sweep") {
+        refreshSweepTargets();
+      }
+    }
+
+    // =========================================================================
+    // KPI Cards Renderer (with Baseline -> Tuned Delta Badges)
+    // =========================================================================
+    function renderKPIs(baseMetrics, tunedMetrics) {
+      const grid = document.getElementById("kpiGrid");
+      const active = tunedMetrics?.ok ? tunedMetrics : baseMetrics;
+      if (!active || !active.ok) return;
+
+      const p = active.primary || {};
+      const bp = (tunedMetrics?.ok && baseMetrics?.ok) ? (baseMetrics.primary || {}) : null;
+
+      const deltaHtml = (oldText, newText) =>
+        bp ? `<span class="delta-pill">${escHtml(oldText)} → ${escHtml(newText)}</span>` : "";
+
+      let cards = [];
+      if (p.analysis === "ac") {
+        cards = [
+          {
+            accent: "#38bdf8",
+            label: "-3dB 截止频率 (f_-3dB)",
+            val: formatFreq(p.f_3db_hz),
+            sub: bp
+              ? deltaHtml(formatFreq(bp.f_3db_hz), formatFreq(p.f_3db_hz))
+              : `扫频 ${formatFreq(p.freq_min_hz)} ~ ${formatFreq(p.freq_max_hz)}`,
+          },
+          {
+            accent: "#34d399",
+            label: "直流增益 (DC Gain)",
+            val: formatNum(p.dc_gain_db, 2, "dB"),
+            sub: bp
+              ? deltaHtml(formatNum(bp.dc_gain_db, 2, "dB"), formatNum(p.dc_gain_db, 2, "dB"))
+              : `线性增益 ${formatNum(p.dc_gain_linear, 3, "V/V")}`,
+          },
+          {
+            accent: "#a78bfa",
+            label: "通带谐振峰 (Peaking)",
+            val: formatNum(p.peaking_db, 2, "dB"),
+            sub: bp
+              ? deltaHtml(formatNum(bp.peaking_db, 2, "dB"), formatNum(p.peaking_db, 2, "dB"))
+              : `峰值 @ ${formatFreq(p.peak_freq_hz)}`,
+          },
+          {
+            accent: "#fbbf24",
+            label: "相位 @ f_-3dB / 滚降",
+            val: p.phase_at_f3db_deg != null ? `${p.phase_at_f3db_deg}°` : "--",
+            sub: p.rolloff_db_per_dec != null ? `高频滚降 ${p.rolloff_db_per_dec} dB/dec` : `节点 V(${p.output_node})`,
+          },
+        ];
+      } else if (p.analysis === "tran") {
+        cards = [
+          {
+            accent: "#34d399",
+            label: "稳态电压 (V_steady)",
+            val: formatNum(p.v_steady_mean_v, 3, "V"),
+            sub: bp
+              ? deltaHtml(formatNum(bp.v_steady_mean_v, 3, "V"), formatNum(p.v_steady_mean_v, 3, "V"))
+              : `RMS ${formatNum(p.v_steady_rms_v, 3, "V")}`,
+          },
+          {
+            accent: "#38bdf8",
+            label: "稳态输出纹波 (Ripple)",
+            val: formatNum(p.ripple_mv, 2, "mV"),
+            sub: bp
+              ? deltaHtml(formatNum(bp.ripple_mv, 1, "mV"), formatNum(p.ripple_mv, 1, "mV"))
+              : `相对纹波 ${formatNum(p.ripple_pct, 2, "%")}`,
+          },
+          {
+            accent: "#fbbf24",
+            label: "过冲 (Overshoot)",
+            val: formatNum(p.overshoot_pct, 2, "%"),
+            sub: bp
+              ? deltaHtml(formatNum(bp.overshoot_pct, 2, "%"), formatNum(p.overshoot_pct, 2, "%"))
+              : `峰值 ${formatNum(p.v_peak_v, 3, "V")}`,
+          },
+          {
+            accent: "#a78bfa",
+            label: "下冲 / 谷值 (Undershoot)",
+            val: formatNum(p.undershoot_pct, 2, "%"),
+            sub: bp
+              ? deltaHtml(formatNum(bp.undershoot_pct, 2, "%"), formatNum(p.undershoot_pct, 2, "%"))
+              : `谷值 ${formatNum(p.v_valley_v, 3, "V")}`,
+          },
+        ];
+      } else {
+        const nodes = Object.entries(p.node_voltages_v || {}).slice(0, 4);
+        cards = nodes.map(([k, v]) => ({
+          accent: "#38bdf8",
+          label: `直流节点 V(${k})`,
+          val: `${v} V`,
+          sub: "OP 静态工作点",
+        }));
+      }
+
+      grid.innerHTML = cards.map((c) => `
+        <div class="kpi-card" style="--kpi-accent:${c.accent};">
+          <div class="kpi-label"><span>${escHtml(c.label)}</span></div>
+          <div class="kpi-value">${escHtml(c.val)}</div>
+          <div class="kpi-sub">${c.sub}</div>
+        </div>
+      `).join("");
+    }
+
+    // =========================================================================
+    // Interactive HiDPI Canvas Chart Renderer (Bode Log-X + Transient)
+    // =========================================================================
+    const canvas = document.getElementById("waveformCanvas");
+    const ctx = canvas.getContext("2d");
+    const chartWrap = document.getElementById("chartWrap");
+    const tooltipEl = document.getElementById("chartTooltip");
+
+    function getActiveCurves() {
+      if (state.overlayCurves && state.overlayCurves.length > 0) {
+        return state.overlayCurves;
+      }
+      const curves = [];
+      if (state.baselineSeries && state.baselineSeries.kind && state.baselineSeries.kind !== "none") {
+        if (state.tunedSeries && state.tunedSeries.kind === state.baselineSeries.kind) {
+          curves.push({
+            label: "Baseline",
+            color: "#94a3b8",
+            dashed: true,
+            series: state.baselineSeries,
+          });
+          curves.push({
+            label: `Tuned V(${state.tunedSeries.output_node || "out"})`,
+            color: state.tunedSeries.kind === "ac" ? "#38bdf8" : "#34d399",
+            dashed: false,
+            series: state.tunedSeries,
+          });
+        } else {
+          curves.push({
+            label: `V(${state.baselineSeries.output_node || "out"})`,
+            color: state.baselineSeries.kind === "ac" ? "#38bdf8" : "#34d399",
+            dashed: false,
+            series: state.baselineSeries,
+          });
+        }
+      }
+      return curves;
+    }
+
+    function renderChart() {
+      const curves = getActiveCurves();
+      const emptyEl = document.getElementById("chartEmpty");
+      const modeBadge = document.getElementById("chartModeBadge");
+      const legendEl = document.getElementById("chartLegend");
+
+      const rect = chartWrap.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      const W = Math.max(300, Math.floor(rect.width));
+      const H = Math.max(240, Math.floor(rect.height));
+      canvas.width = W * dpr;
+      canvas.height = H * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+
+      if (!curves.length || curves[0].series.kind === "op" || curves[0].series.kind === "none") {
+        emptyEl.style.display = "flex";
+        modeBadge.textContent = "待仿真";
+        state.lastPlotLayout = null;
+        return;
+      }
+      emptyEl.style.display = "none";
+
+      const kind = curves[0].series.kind;
+      modeBadge.textContent = kind === "ac" ? "AC 波特图 (Log-X)" : "TRAN 瞬态波形";
+      modeBadge.className = "badge " + (kind === "ac" ? "badge-cyan" : "badge-ok");
+
+      const hasEnv = Boolean(state.mcEnvelope && state.mcEnvelope.kind === kind && state.mcEnvelope.x?.length);
+      let legendHtml = curves.map((c) => `
+        <span class="legend-item">
+          <span class="legend-line ${c.dashed ? "dashed" : ""}" style="${c.dashed ? "" : "background:" + c.color + ";"}"></span>
+          ${escHtml(c.label)}
+        </span>
+      `).join("");
+      if (hasEnv) {
+        legendHtml += `
+          <span class="legend-item">
+            <span class="legend-swatch"></span>
+            MC Min/Max 包络带
+          </span>
+        `;
+      }
+      legendEl.innerHTML = legendHtml;
+
+      if (kind === "ac") {
+        drawBodePlot(W, H, curves);
+      } else if (kind === "tran") {
+        drawTransientPlot(W, H, curves);
+      }
+    }
+
+    function drawBodePlot(W, H, curves) {
+      const padL = 56, padR = 28, padT = 16, padB = 30, gap = 20;
+      const plotW = W - padL - padR;
+      const magH = Math.floor((H - padT - padB - gap) * 0.56);
+      const phaY0 = padT + magH + gap;
+      const phaH = H - phaY0 - padB;
+
+      const env = (state.mcEnvelope && state.mcEnvelope.kind === "ac" && state.mcEnvelope.x?.length)
+        ? state.mcEnvelope
+        : null;
+
+      // Global X (log10 freq), Mag, Phase bounds
+      let minF = Infinity, maxF = -Infinity;
+      let minM = Infinity, maxM = -Infinity;
+      let minP = Infinity, maxP = -Infinity;
+
+      for (const c of curves) {
+        const fs = c.series.frequency_hz || [];
+        const ms = c.series.magnitude_db || [];
+        const ps = c.series.phase_deg || [];
+        for (let i = 0; i < fs.length; i++) {
+          if (fs[i] > 0) {
+            if (fs[i] < minF) minF = fs[i];
+            if (fs[i] > maxF) maxF = fs[i];
+          }
+          if (ms[i] < minM) minM = ms[i];
+          if (ms[i] > maxM) maxM = ms[i];
+          if (ps[i] < minP) minP = ps[i];
+          if (ps[i] > maxP) maxP = ps[i];
+        }
+      }
+
+      if (env) {
+        for (let i = 0; i < env.x.length; i++) {
+          if (env.x[i] > 0) {
+            if (env.x[i] < minF) minF = env.x[i];
+            if (env.x[i] > maxF) maxF = env.x[i];
+          }
+          if (env.min_y[i] < minM) minM = env.min_y[i];
+          if (env.max_y[i] > maxM) maxM = env.max_y[i];
+        }
+      }
+
+      const logMin = Math.log10(Math.max(minF, 1e-3));
+      const logMax = Math.log10(Math.max(maxF, minF * 10));
+      const mPad = Math.max(3, (maxM - minM) * 0.12);
+      minM = Math.floor((minM - mPad) / 5) * 5;
+      maxM = Math.ceil((maxM + mPad) / 5) * 5;
+      if (maxM - minM < 10) { maxM += 5; minM -= 5; }
+
+      const pPad = Math.max(10, (maxP - minP) * 0.1);
+      minP = Math.floor((minP - pPad) / 45) * 45;
+      maxP = Math.ceil((maxP + pPad) / 45) * 45;
+      if (maxP - minP < 45) { maxP += 45; minP -= 45; }
+
+      const mapX = (f) => padL + ((Math.log10(Math.max(f, 1e-6)) - logMin) / (logMax - logMin)) * plotW;
+      const mapM = (m) => padT + (1 - (m - minM) / (maxM - minM)) * magH;
+      const mapP = (p) => phaY0 + (1 - (p - minP) / (maxP - minP)) * phaH;
+
+      // Pane backgrounds
+      ctx.fillStyle = "#0b1222";
+      ctx.fillRect(padL, padT, plotW, magH);
+      ctx.fillRect(padL, phaY0, plotW, phaH);
+
+      // Log-X Grid (decades + sub-decades)
+      const decStart = Math.floor(logMin);
+      const decEnd = Math.ceil(logMax);
+      ctx.font = "10.5px Consolas, monospace";
+      ctx.textAlign = "center";
+
+      for (let d = decStart; d <= decEnd; d++) {
+        const base = Math.pow(10, d);
+        for (let m = 1; m <= 9; m++) {
+          const f = base * m;
+          const lf = Math.log10(f);
+          if (lf < logMin - 1e-6 || lf > logMax + 1e-6) continue;
+          const x = mapX(f);
+          ctx.beginPath();
+          ctx.strokeStyle = m === 1 ? "rgba(148, 163, 184, 0.22)" : "rgba(148, 163, 184, 0.07)";
+          ctx.lineWidth = 1;
+          ctx.moveTo(x, padT);
+          ctx.lineTo(x, padT + magH);
+          ctx.moveTo(x, phaY0);
+          ctx.lineTo(x, phaY0 + phaH);
+          ctx.stroke();
+
+          if (m === 1) {
+            ctx.fillStyle = "#64748b";
+            ctx.fillText(formatFreqShort(f), x, H - 10);
+          }
+        }
+      }
+
+      // Horizontal Y grids
+      drawYGrid(padL, padT, plotW, magH, minM, maxM, 4, (v) => v.toFixed(0) + " dB");
+      drawYGrid(padL, phaY0, plotW, phaH, minP, maxP, 3, (v) => v.toFixed(0) + "°");
+
+      // Pane borders & captions
+      ctx.strokeStyle = "#1e293b";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(padL, padT, plotW, magH);
+      ctx.strokeRect(padL, phaY0, plotW, phaH);
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.textAlign = "left";
+      ctx.font = "10.5px sans-serif";
+      ctx.fillText("幅频 Magnitude (dB)", padL + 8, padT + 14);
+      ctx.fillText("相频 Phase (deg)", padL + 8, phaY0 + 14);
+
+      // Draw Monte Carlo Envelope Band (Magnitude)
+      if (env) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, padT, plotW, magH);
+        ctx.clip();
+        ctx.beginPath();
+        for (let i = 0; i < env.x.length; i++) {
+          const x = mapX(env.x[i]), y = mapM(env.max_y[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        for (let i = env.x.length - 1; i >= 0; i--) {
+          ctx.lineTo(mapX(env.x[i]), mapM(env.min_y[i]));
+        }
+        ctx.closePath();
+        ctx.fillStyle = "rgba(56, 189, 248, 0.20)";
+        ctx.fill();
+
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        for (let i = 0; i < env.x.length; i++) {
+          const x = mapX(env.x[i]), y = mapM(env.max_y[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.beginPath();
+        for (let i = 0; i < env.x.length; i++) {
+          const x = mapX(env.x[i]), y = mapM(env.min_y[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Draw Curves
+      curves.forEach((c) => {
+        const fs = c.series.frequency_hz || [];
+        const ms = c.series.magnitude_db || [];
+        const ps = c.series.phase_deg || [];
+        // Magnitude
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, padT, plotW, magH);
+        ctx.clip();
+        ctx.strokeStyle = c.color;
+        ctx.lineWidth = c.dashed ? 1.5 : 2.2;
+        ctx.setLineDash(c.dashed ? [6, 4] : []);
+        ctx.beginPath();
+        for (let i = 0; i < fs.length; i++) {
+          const x = mapX(fs[i]), y = mapM(ms[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // Phase
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, phaY0, plotW, phaH);
+        ctx.clip();
+        ctx.strokeStyle = c.dashed ? "#64748b" : (curves.length <= 2 ? "#a78bfa" : c.color);
+        ctx.lineWidth = c.dashed ? 1.3 : 1.8;
+        ctx.setLineDash(c.dashed ? [5, 4] : []);
+        ctx.beginPath();
+        for (let i = 0; i < fs.length; i++) {
+          const x = mapX(fs[i]), y = mapP(ps[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      state.lastPlotLayout = {
+        kind: "ac",
+        padL, padR, padT, padB, plotW, magH, phaY0, phaH,
+        logMin, logMax, mapX, mapM, mapP, curves, env,
+      };
+
+      if (state.hoverX !== null) drawHoverOverlay();
+    }
+
+    function drawTransientPlot(W, H, curves) {
+      const padL = 56, padR = 36, padT = 18, padB = 30;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      const env = (state.mcEnvelope && state.mcEnvelope.kind === "tran" && state.mcEnvelope.x?.length)
+        ? state.mcEnvelope
+        : null;
+
+      let minT = Infinity, maxT = -Infinity;
+      let minV = Infinity, maxV = -Infinity;
+
+      for (const c of curves) {
+        const ts = c.series.time_s || [];
+        const vs = c.series.voltage_v || [];
+        for (let i = 0; i < ts.length; i++) {
+          if (ts[i] < minT) minT = ts[i];
+          if (ts[i] > maxT) maxT = ts[i];
+          if (vs[i] < minV) minV = vs[i];
+          if (vs[i] > maxV) maxV = vs[i];
+        }
+      }
+      if (env) {
+        for (let i = 0; i < env.x.length; i++) {
+          if (env.x[i] < minT) minT = env.x[i];
+          if (env.x[i] > maxT) maxT = env.x[i];
+          if (env.min_y[i] < minV) minV = env.min_y[i];
+          if (env.max_y[i] > maxV) maxV = env.max_y[i];
+        }
+      }
+
+      if (maxT <= minT) maxT = minT + 1e-3;
+      const vSpan = Math.max(1e-3, maxV - minV);
+      minV -= vSpan * 0.1;
+      maxV += vSpan * 0.12;
+
+      const mapX = (t) => padL + ((t - minT) / (maxT - minT)) * plotW;
+      const mapY = (v) => padT + (1 - (v - minV) / (maxV - minV)) * plotH;
+
+      ctx.fillStyle = "#0b1222";
+      ctx.fillRect(padL, padT, plotW, plotH);
+
+      // X grid (6 divisions)
+      ctx.font = "10.5px Consolas, monospace";
+      ctx.textAlign = "center";
+      for (let i = 0; i <= 6; i++) {
+        const t = minT + (i / 6) * (maxT - minT);
+        const x = mapX(t);
+        ctx.beginPath();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + plotH);
+        ctx.stroke();
+        ctx.fillStyle = "#64748b";
+        ctx.fillText(formatTime(t), x, H - 10);
+      }
+
+      drawYGrid(padL, padT, plotW, plotH, minV, maxV, 5, (v) => v.toFixed(2) + " V");
+
+      ctx.strokeStyle = "#1e293b";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(padL, padT, plotW, plotH);
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.textAlign = "left";
+      ctx.font = "10.5px sans-serif";
+      ctx.fillText("瞬态输出电压 V(t)", padL + 8, padT + 14);
+
+      // Draw Monte Carlo Envelope Band (Transient)
+      if (env) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, padT, plotW, plotH);
+        ctx.clip();
+        ctx.beginPath();
+        for (let i = 0; i < env.x.length; i++) {
+          const x = mapX(env.x[i]), y = mapY(env.max_y[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        for (let i = env.x.length - 1; i >= 0; i--) {
+          ctx.lineTo(mapX(env.x[i]), mapY(env.min_y[i]));
+        }
+        ctx.closePath();
+        ctx.fillStyle = "rgba(52, 211, 153, 0.22)";
+        ctx.fill();
+
+        ctx.strokeStyle = "rgba(52, 211, 153, 0.55)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        for (let i = 0; i < env.x.length; i++) {
+          const x = mapX(env.x[i]), y = mapY(env.max_y[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.beginPath();
+        for (let i = 0; i < env.x.length; i++) {
+          const x = mapX(env.x[i]), y = mapY(env.min_y[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      curves.forEach((c) => {
+        const ts = c.series.time_s || [];
+        const vs = c.series.voltage_v || [];
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(padL, padT, plotW, plotH);
+        ctx.clip();
+        ctx.strokeStyle = c.color;
+        ctx.lineWidth = c.dashed ? 1.5 : 2.1;
+        ctx.setLineDash(c.dashed ? [6, 4] : []);
+        ctx.beginPath();
+        for (let i = 0; i < ts.length; i++) {
+          const x = mapX(ts[i]), y = mapY(vs[i]);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      });
+
+      state.lastPlotLayout = {
+        kind: "tran",
+        padL, padR, padT, padB, plotW, plotH,
+        minT, maxT, mapX, mapY, curves, env,
+      };
+
+      if (state.hoverX !== null) drawHoverOverlay();
+    }
+
+    function drawYGrid(padL, y0, plotW, plotH, minVal, maxVal, steps, fmt) {
+      ctx.font = "10.5px Consolas, monospace";
+      ctx.textAlign = "right";
+      for (let i = 0; i <= steps; i++) {
+        const frac = i / steps;
+        const val = maxVal - frac * (maxVal - minVal);
+        const y = y0 + frac * plotH;
+        ctx.beginPath();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.13)";
+        ctx.lineWidth = 1;
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + plotW, y);
+        ctx.stroke();
+        ctx.fillStyle = "#64748b";
+        ctx.fillText(fmt(val), padL - 7, y + 3.5);
+      }
+    }
+
+    function formatFreqShort(f) {
+      if (f >= 1e6) return (f / 1e6) + "M";
+      if (f >= 1e3) return (f / 1e3) + "k";
+      return String(f);
+    }
+
+    function nearestIndex(arr, target) {
+      let lo = 0, hi = arr.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo > 0 && Math.abs(arr[lo - 1] - target) < Math.abs(arr[lo] - target)) {
+        return lo - 1;
+      }
+      return lo;
+    }
+
+    function drawHoverOverlay() {
+      const L = state.lastPlotLayout;
+      if (!L || state.hoverX === null) return;
+      const x = state.hoverX;
+      if (x < L.padL || x > L.padL + L.plotW) {
+        tooltipEl.style.display = "none";
+        return;
+      }
+
+      // Vertical crosshair
+      ctx.save();
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      if (L.kind === "ac") {
+        ctx.moveTo(x, L.padT);
+        ctx.lineTo(x, L.phaY0 + L.phaH);
+      } else {
+        ctx.moveTo(x, L.padT);
+        ctx.lineTo(x, L.padT + L.plotH);
+      }
+      ctx.stroke();
+      ctx.restore();
+
+      const lines = [];
+      if (L.kind === "ac") {
+        const lf = L.logMin + ((x - L.padL) / L.plotW) * (L.logMax - L.logMin);
+        const freq = Math.pow(10, lf);
+        lines.push(`<div style="color:#94a3b8;margin-bottom:3px;">f = ${formatFreq(freq)}</div>`);
+        L.curves.forEach((c) => {
+          const fs = c.series.frequency_hz || [];
+          if (!fs.length) return;
+          const idx = nearestIndex(fs, freq);
+          const m = c.series.magnitude_db[idx];
+          const p = c.series.phase_deg[idx];
+          const cx = L.mapX(fs[idx]);
+          const cyM = L.mapM(m);
+          ctx.fillStyle = c.color;
+          ctx.beginPath();
+          ctx.arc(cx, cyM, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+          lines.push(`<div><span style="color:${c.color};">●</span> ${escHtml(c.label)}: <strong>${m.toFixed(2)} dB</strong> (${p.toFixed(1)}°)</div>`);
+        });
+        if (L.env && L.env.x?.length) {
+          const eIdx = nearestIndex(L.env.x, freq);
+          lines.push(`<div style="color:#7dd3fc;">▤ MC 包络: <strong>${L.env.min_y[eIdx].toFixed(2)} ~ ${L.env.max_y[eIdx].toFixed(2)} dB</strong></div>`);
+        }
+      } else {
+        const t = L.minT + ((x - L.padL) / L.plotW) * (L.maxT - L.minT);
+        lines.push(`<div style="color:#94a3b8;margin-bottom:3px;">t = ${formatTime(t)}</div>`);
+        L.curves.forEach((c) => {
+          const ts = c.series.time_s || [];
+          if (!ts.length) return;
+          const idx = nearestIndex(ts, t);
+          const v = c.series.voltage_v[idx];
+          const cx = L.mapX(ts[idx]);
+          const cy = L.mapY(v);
+          ctx.fillStyle = c.color;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+          lines.push(`<div><span style="color:${c.color};">●</span> ${escHtml(c.label)}: <strong>${v.toFixed(4)} V</strong></div>`);
+        });
+        if (L.env && L.env.x?.length) {
+          const eIdx = nearestIndex(L.env.x, t);
+          lines.push(`<div style="color:#6ee7b7;">▤ MC 包络: <strong>${L.env.min_y[eIdx].toFixed(4)} ~ ${L.env.max_y[eIdx].toFixed(4)} V</strong></div>`);
+        }
+      }
+
+      tooltipEl.innerHTML = lines.join("");
+      tooltipEl.style.display = "block";
+      const wrapW = chartWrap.clientWidth;
+      const tipW = tooltipEl.offsetWidth || 180;
+      const leftPos = x + 14 + tipW > wrapW ? Math.max(8, x - tipW - 14) : x + 14;
+      tooltipEl.style.left = leftPos + "px";
+      tooltipEl.style.top = "12px";
+    }
+
+    canvas.addEventListener("mousemove", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      state.hoverX = e.clientX - rect.left;
+      renderChart();
+    });
+    canvas.addEventListener("mouseleave", () => {
+      state.hoverX = null;
+      tooltipEl.style.display = "none";
+      renderChart();
+    });
+
+    const ro = new ResizeObserver(() => renderChart());
+    ro.observe(chartWrap);
+
+    // =========================================================================
+    // Event Listener Bindings (Zero inline onclick/onchange handlers)
+    // =========================================================================
+    function initEventBindings() {
+      // Header provider pills <-> #providerSelect bidirectional sync
+      document.querySelectorAll(".prov-pill").forEach((pill) => {
+        pill.addEventListener("click", () => {
+          const prov = pill.dataset.provider;
+          if (prov) selectProvider(prov);
+        });
+      });
+      document.getElementById("providerSelect").addEventListener("change", (e) => {
+        selectProvider(e.target.value);
+      });
+
+      // Header config button & modal controls
+      document.getElementById("btnOpenConfig").addEventListener("click", openConfigModal);
+      document.getElementById("btnModalClose").addEventListener("click", closeConfigModal);
+      document.getElementById("btnModalCancel").addEventListener("click", closeConfigModal);
+      document.getElementById("configModal").addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) closeConfigModal();
+      });
+      document.querySelectorAll(".modal-tab").forEach((tab) => {
+        tab.addEventListener("click", () => {
+          const prov = tab.dataset.mtab;
+          if (prov) switchModalProvider(prov);
+        });
+      });
+      document.getElementById("btnToggleKey").addEventListener("click", toggleKeyVisibility);
+      document.getElementById("cfgPresetModel").addEventListener("change", onPresetModelPick);
+      document.getElementById("btnTestConn").addEventListener("click", testProviderConnection);
+      document.getElementById("btnSaveCfg").addEventListener("click", saveProviderConfig);
+
+      // Netlist editor toolbar
+      document.getElementById("btnSanitizeEda").addEventListener("click", runEdaSanitize);
+      document.getElementById("btnReloadExample").addEventListener("click", reloadCurrentExample);
+      document.getElementById("btnCloseSanitize").addEventListener("click", () => {
+        document.getElementById("sanitizeBanner").classList.remove("visible");
+      });
+
+      // Primary actions & deterministic physics tools
+      document.getElementById("btnSimulate").addEventListener("click", () => runSingleSimulation(false));
+      document.getElementById("btnAgent").addEventListener("click", toggleAgentRun);
+      document.getElementById("btnCompare").addEventListener("click", runMultiModelCompare);
+      document.getElementById("btnSciPyOpt").addEventListener("click", runSciPyOptimize);
+      document.getElementById("btnToggleOptPanel").addEventListener("click", () => {
+        const panel = document.getElementById("optQuickPanel");
+        const opened = panel.classList.toggle("open");
+        document.getElementById("btnToggleOptPanel").textContent = opened ? "收起目标 ▴" : "自定义目标 ▾";
+      });
+      document.getElementById("btnQuickMc").addEventListener("click", () => switchTab("mc"));
+      document.getElementById("btnQuickSweep").addEventListener("click", () => switchTab("sweep"));
+      document.getElementById("btnApplyOptNetlist").addEventListener("click", applyOptimizedNetlist);
+      document.getElementById("btnOptViewBom").addEventListener("click", () => switchTab("bom"));
+
+      // Chart & Bottom 6 Tabs
+      document.getElementById("iterSelect").addEventListener("change", onSelectIteration);
+      document.querySelectorAll(".tab-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tab = btn.dataset.tab;
+          if (tab) switchTab(tab);
+        });
+      });
+
+      // Report tab buttons
+      document.getElementById("btnCopyNetlist").addEventListener("click", copyFinalNetlist);
+      document.getElementById("btnApplyNetlist").addEventListener("click", applyFinalNetlist);
+      document.getElementById("btnDownloadNetlist").addEventListener("click", downloadFinalNetlist);
+
+      // Compare tab buttons + delegated table actions
+      document.getElementById("btnOverlayCompare").addEventListener("click", overlayCompareCurves);
+      document.getElementById("compareContent").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-cmp-action]");
+        if (!btn) return;
+        const idx = parseInt(btn.dataset.cmpIdx, 10);
+        if (btn.dataset.cmpAction === "report") inspectCompareItem(idx);
+        else if (btn.dataset.cmpAction === "apply") applyCompareNetlist(idx);
+      });
+
+      // Monte Carlo tab controls + delegated metric selector
+      document.getElementById("btnRunMc").addEventListener("click", runMonteCarloAnalysis);
+      document.getElementById("mcContent").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-mc-metric]");
+        if (!btn) return;
+        state.mcSelectedMetric = btn.dataset.mcMetric;
+        renderMonteCarloResults();
+      });
+
+      // Parameter Sweep tab controls
+      document.getElementById("btnRunSweep").addEventListener("click", runParameterSweepAnalysis);
+      document.getElementById("sweepTarget").addEventListener("change", autoFillSweepRangeForSelected);
+
+      // BOM ECO tab controls
+      document.getElementById("btnSetBomBase").addEventListener("click", () => {
+        state.initialNetlist = netlistEl.value;
+        showToast("已将当前网表设为新的 BOM 对比基线", "ok");
+        refreshBomDiff(true);
+      });
+      document.getElementById("btnRefreshBom").addEventListener("click", () => refreshBomDiff(false));
+      document.getElementById("btnCopyBomMd").addEventListener("click", copyBomMarkdown);
+      document.getElementById("btnDownloadBomCsv").addEventListener("click", downloadBomCsv);
+    }
+
+    // Boot
+    initEventBindings();
+    updateLineNumbers();
+    initApp();
+  </script>
+</body>
+</html>

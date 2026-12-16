@@ -1,0 +1,25 @@
+* 5V-to-3.3V LDO Regulator Load-Step Transient Response
+* Load steps from 50mA to 500mA at t=0.5ms; tune Cout / Resr / Ccomp to minimize load-step droop & overshoot
+Vin in 0 DC 5
+Vref ref 0 DC 1.2
+
+* Feedback divider sets Vout = Vref * (1 + Rtop/Rbot) -> 1.2 * (1 + 17.5k/10k) = 3.3V
+Rtop out fb 17.5k
+Rbot fb 0 10k
+
+* Behavioral LDO error amp + pass element (clamped so Vout <= Vin)
+Eerr err_raw 0 ref fb 80
+Rcomp err_raw gate 10k
+Ccomp gate 0 47n
+Bpass in out I = { max(0, min(1.2, 0.5 * V(gate))) * (V(in) > V(out) ? 1 : 0) }
+Rbleed out 0 1k
+
+* Output capacitor with ESR
+Cout out cap_mid 4.7u
+Resr cap_mid 0 200m
+
+* Pulsed load current: 50mA steady, steps to 500mA at 0.5ms for 1ms
+Iload out 0 PULSE(50m 500m 0.5m 5u 5u 1m 3m)
+
+.tran 2u 2.5m
+.end

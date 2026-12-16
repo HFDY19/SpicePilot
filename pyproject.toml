@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spicepilot"
+version = "0.1.0"
+description = "SpicePilot: AI-assisted circuit simulation, verification, and closed-loop parameter tuning agent (DeepSeek / GPT / Gemini + ngspice + MCP)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=3.5.0",
+    "openai>=1.60.0",
+    "mcp>=1.6.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.7.0",
+    "python-dotenv>=1.0.1",
+    "numpy>=1.26.0",
+    "scipy>=1.13.0",
+    "matplotlib>=3.9.0",
+    "typer>=0.12.0",
+    "rich>=13.8.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+spicepilot = "spicepilot.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["spicepilot*"]

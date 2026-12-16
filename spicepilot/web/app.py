@@ -1,0 +1,800 @@
+"""FastAPI backend for the SpicePilot EDA + AI Circuit Tuning Workbench."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from dotenv import set_key
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from spicepilot.agent.loop import SpicePilotAgent
+from spicepilot.config import (
+    ProviderName,
+    SpicePilotConfig,
+    load_config,
+    normalize_provider,
+)
+from spicepilot.models.factory import create_llm_client
+from spicepilot.spice.analysis import (
+    optimize_circuit_parameters,
+    run_monte_carlo,
+    run_parameter_sweep,
+)
+from spicepilot.spice.backend import detect_ngspice_engine, run_spice_simulation
+from spicepilot.spice.eda_bridge import generate_bom_diff, sanitize_eda_netlist
+from spicepilot.spice.metrics import extract_metrics
+from spicepilot.spice.parser import validate_netlist
+from spicepilot.spice.plotter import extract_chart_series
+from spicepilot.tools.registry import list_example_circuits, load_example_circuit
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+INDEX_HTML = STATIC_DIR / "index.html"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+ENV_KEY_MAP: dict[ProviderName, tuple[str, str, str]] = {
+    "deepseek": ("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL"),
+    "openai": ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"),
+    "gemini": ("GEMINI_API_KEY", "GEMINI_BASE_URL", "GEMINI_MODEL"),
+}
+
+EXAMPLE_PRESETS: dict[str, dict[str, str]] = {
+    "rc_lowpass": {
+        "label": "RC低通",
+        "output_node": "out",
+        "input_node": "in",
+        "analysis": "ac",
+        "default_goal": (
+            "使用 E24 标准阻容值调整 R1、C1，将一阶 RC 低通滤波器的 -3dB 截止频率精确调整至 "
+            "1 kHz（允许误差 ±5%），电阻优先保持在 1k~100k 合理工程范围。"
+        ),
+    },
+    "opamp_noninv": {
+        "label": "同相运放",
+        "output_node": "out",
+        "input_node": "in",
+        "analysis": "ac",
+        "default_goal": (
+            "使用 E24 标准电阻调整反馈网络 Rf、Rg，使同相放大器的通带增益达到 20 dB（10 倍，误差 ±0.3 dB），"
+            "并在 10MHz GBW 运放约束下验证其 -3dB 带宽接近 1 MHz。"
+        ),
+    },
+    "sallen_key_lpf": {
+        "label": "Sallen-Key有源滤波",
+        "output_node": "out",
+        "input_node": "in",
+        "analysis": "ac",
+        "default_goal": (
+            "使用 E24 标准器件调整 R1、R2、C1、C2，将二阶 Sallen-Key 低通滤波器优化为 10 kHz "
+            "Butterworth 平坦响应：-3dB 截止频率在 9.5~10.5 kHz 之间，通带谐振峰 peaking < 0.3 dB。"
+        ),
+    },
+    "buck_converter": {
+        "label": "Buck电源纹波",
+        "output_node": "out",
+        "input_node": "",
+        "analysis": "tran",
+        "default_goal": (
+            "优化 12V→5V Buck 输出级 LC 滤波器件（L1、C1，必要时评估 Resr），在保持稳态输出电压约 5V 的前提下，"
+            "将输出纹波压低至 < 30 mV，同时确保启动过冲 < 10%。"
+        ),
+    },
+    "ldo_regulator": {
+        "label": "LDO负载瞬态",
+        "output_node": "out",
+        "input_node": "",
+        "analysis": "tran",
+        "default_goal": (
+            "优化 LDO 输出电容 Cout、ESR（Resr）与补偿电容 Ccomp，在 50mA→500mA 负载阶跃下保持稳态输出约 3.3V，"
+            "将瞬态下冲（undershoot）与过冲（overshoot）均压低至 < 3%（约 < 100 mV）。"
+        ),
+    },
+}
+
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ALLOWED_RUN_EXTS = {".png", ".cir", ".md", ".json"}
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Request Schemas
+# ---------------------------------------------------------------------------
+
+
+class ProviderUpdateRequest(BaseModel):
+    provider: str
+    api_key: str | None = None
+    base_url: str | None = None
+    model: str | None = None
+    save_env: bool = False
+    set_default: bool = False
+
+
+class ProviderTestRequest(BaseModel):
+    provider: str
+    model: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
+
+
+class SimulateRequest(BaseModel):
+    netlist: str
+    output_node: str | None = None
+    input_node: str | None = None
+    analysis_override: str | None = None
+    check_freq_hz: float | None = None
+
+
+class AgentStreamRequest(BaseModel):
+    netlist: str
+    goal: str
+    provider: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
+    output_node: str = "out"
+    input_node: str | None = None
+    e_series: str = "E24"
+    max_steps: int | None = Field(default=None, ge=1, le=30)
+
+
+class CompareRequest(BaseModel):
+    netlist: str
+    goal: str
+    providers: list[str]
+    output_node: str = "out"
+    input_node: str | None = None
+    e_series: str = "E24"
+    max_steps: int | None = Field(default=None, ge=1, le=30)
+    models: dict[str, str] | None = None
+
+
+class EdaSanitizeRequest(BaseModel):
+    raw_netlist: str
+    default_analysis: str = ".ac dec 50 1 1meg"
+    inject_ac_if_missing: bool = False
+
+
+class MonteCarloRequest(BaseModel):
+    netlist: str
+    output_node: str = "out"
+    input_node: str | None = None
+    trials: int = Field(default=20, ge=3, le=100)
+    r_tol_pct: float = Field(default=1.0, ge=0.0, le=50.0)
+    c_tol_pct: float = Field(default=10.0, ge=0.0, le=50.0)
+    l_tol_pct: float = Field(default=10.0, ge=0.0, le=50.0)
+    distribution: str = "gaussian"
+    spec_bounds: dict[str, dict[str, float]] | None = None
+    seed: int = 42
+    max_workers: int = Field(default=4, ge=1, le=8)
+
+
+class SweepRequest(BaseModel):
+    netlist: str
+    target: str
+    values: list[str] | None = None
+    start: str | None = None
+    stop: str | None = None
+    steps: int = Field(default=6, ge=2, le=15)
+    scale: str = "log"
+    output_node: str = "out"
+    input_node: str | None = None
+    max_workers: int = Field(default=4, ge=1, le=8)
+
+
+class OptimizeRequest(BaseModel):
+    netlist: str
+    tunable_params: list[dict[str, Any]]
+    objectives: dict[str, dict[str, float]]
+    output_node: str = "out"
+    input_node: str | None = None
+    snap_e_series: str = "E24"
+    max_evals: int = Field(default=35, ge=8, le=80)
+
+
+class BomDiffRequest(BaseModel):
+    initial_netlist: str
+    final_netlist: str
+    series: str = "E24"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _clean_opt(val: str | None) -> str | None:
+    if val is None:
+        return None
+    stripped = val.strip()
+    return stripped if stripped else None
+
+
+def _persist_provider_to_env(
+    provider: ProviderName,
+    api_key: str | None,
+    base_url: str | None,
+    model: str | None,
+    set_default: bool = False,
+    env_path: Path | None = None,
+) -> Path:
+    target = env_path or (PROJECT_ROOT / ".env")
+    if not target.exists():
+        target.write_text("# SpicePilot environment configuration\n", encoding="utf-8")
+
+    key_env, url_env, model_env = ENV_KEY_MAP[provider]
+    if api_key is not None and api_key.strip():
+        set_key(str(target), key_env, api_key.strip())
+    if base_url is not None:
+        set_key(str(target), url_env, base_url.strip())
+    if model is not None and model.strip():
+        set_key(str(target), model_env, model.strip())
+    if set_default:
+        set_key(str(target), "SPICEPILOT_DEFAULT_PROVIDER", provider)
+    return target
+
+
+def _enriched_examples() -> list[dict[str, Any]]:
+    raw_items = list_example_circuits()
+    enriched: list[dict[str, Any]] = []
+    preferred_order = [
+        "rc_lowpass",
+        "opamp_noninv",
+        "sallen_key_lpf",
+        "buck_converter",
+        "ldo_regulator",
+    ]
+    order_idx = {name: i for i, name in enumerate(preferred_order)}
+
+    for item in raw_items:
+        name = item["name"]
+        preset = EXAMPLE_PRESETS.get(name, {})
+        enriched.append(
+            {
+                "name": name,
+                "filename": item["filename"],
+                "title": item["title"],
+                "label": preset.get("label", name),
+                "default_goal": preset.get(
+                    "default_goal",
+                    "请先执行基线仿真并分析当前电路的关键频域/时域指标，再提出并验证参数优化方案。",
+                ),
+                "output_node": preset.get("output_node", "out"),
+                "input_node": preset.get("input_node", ""),
+                "analysis": preset.get("analysis", "ac"),
+            }
+        )
+
+    enriched.sort(key=lambda x: (order_idx.get(x["name"], 999), x["name"]))
+    return enriched
+
+
+def _to_plot_url(plot_file: str | None, runs_root: Path) -> str | None:
+    if not plot_file:
+        return None
+    try:
+        p = Path(plot_file).resolve()
+        root = runs_root.resolve()
+        if not p.is_relative_to(root):
+            return None
+        rel = p.relative_to(root)
+        parts = rel.parts
+        if len(parts) == 2:
+            return f"/api/runs/{parts[0]}/{parts[1]}"
+    except Exception:
+        return None
+    return None
+
+
+def _runs_root(config: SpicePilotConfig) -> Path:
+    out_dir = Path(config.output_dir)
+    if not out_dir.is_absolute():
+        return (PROJECT_ROOT / out_dir).resolve()
+    return out_dir.resolve()
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App Factory
+# ---------------------------------------------------------------------------
+
+
+def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
+    app = FastAPI(
+        title="SpicePilot Workbench",
+        description="AI Closed-Loop SPICE Circuit Simulation & Parameter Tuning Workbench",
+        version="0.1.0",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    config: SpicePilotConfig = initial_config or load_config(PROJECT_ROOT / ".env")
+    # Ensure relative output_dir anchors consistently under project root
+    if not Path(config.output_dir).is_absolute():
+        config.output_dir = PROJECT_ROOT / config.output_dir
+    config_lock = threading.Lock()
+    app.state.config = config
+
+    @app.get("/", response_class=FileResponse)
+    async def serve_index() -> FileResponse:
+        if not INDEX_HTML.is_file():
+            raise HTTPException(status_code=404, detail="Frontend index.html not found.")
+        return FileResponse(str(INDEX_HTML), media_type="text/html; charset=utf-8")
+
+    @app.get("/api/status")
+    async def api_status() -> dict[str, Any]:
+        with config_lock:
+            public_cfg = config.public_summary()
+            dll_override = config.ngspice_dll_path
+            bin_override = config.ngspice_bin_path
+        engine = detect_ngspice_engine(dll_override=dll_override, bin_override=bin_override)
+        return {
+            "ok": True,
+            "config": public_cfg,
+            "engine": {
+                "backend": engine.backend,
+                "path": engine.path,
+                "source": engine.source,
+                "available": engine.backend != "none",
+            },
+            "examples": _enriched_examples(),
+        }
+
+    @app.post("/api/config/provider")
+    async def api_update_provider(req: ProviderUpdateRequest) -> dict[str, Any]:
+        try:
+            prov = normalize_provider(req.provider)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        saved_env = False
+        with config_lock:
+            config.update_provider(
+                provider=prov,
+                api_key=req.api_key,
+                base_url=req.base_url,
+                model=req.model,
+            )
+            if req.set_default:
+                config.default_provider = prov
+            if req.save_env:
+                _persist_provider_to_env(
+                    provider=prov,
+                    api_key=req.api_key,
+                    base_url=req.base_url,
+                    model=req.model,
+                    set_default=req.set_default,
+                )
+                saved_env = True
+            summary = config.public_summary()
+
+        return {
+            "ok": True,
+            "provider": prov,
+            "saved_env": saved_env,
+            "config": summary,
+        }
+
+    @app.post("/api/config/test")
+    async def api_test_provider(req: ProviderTestRequest) -> dict[str, Any]:
+        try:
+            prov = normalize_provider(req.provider)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        def _run_probe() -> dict[str, Any]:
+            try:
+                client = create_llm_client(
+                    provider=prov,
+                    model=_clean_opt(req.model),
+                    api_key=_clean_opt(req.api_key),
+                    base_url=_clean_opt(req.base_url),
+                    config=config,
+                )
+                return client.test_connection()
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "provider": prov,
+                    "model": _clean_opt(req.model) or config.providers[prov].model,
+                    "error": str(exc),
+                }
+
+        return await asyncio.to_thread(_run_probe)
+
+    @app.get("/api/examples")
+    async def api_list_examples() -> dict[str, Any]:
+        return {"examples": _enriched_examples()}
+
+    @app.get("/api/examples/{name}")
+    async def api_get_example(name: str) -> dict[str, Any]:
+        if not _SAFE_SEGMENT_RE.match(name) or ".." in name:
+            raise HTTPException(status_code=400, detail="Invalid example name.")
+        try:
+            netlist = load_example_circuit(name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        stem = Path(name).stem
+        preset = EXAMPLE_PRESETS.get(stem, {})
+        first_line = netlist.splitlines()[0].lstrip("* ").strip() if netlist.splitlines() else stem
+        return {
+            "name": stem,
+            "title": first_line,
+            "label": preset.get("label", stem),
+            "netlist": netlist,
+            "default_goal": preset.get(
+                "default_goal",
+                "请先执行基线仿真并分析当前电路的关键频域/时域指标，再提出并验证参数优化方案。",
+            ),
+            "output_node": preset.get("output_node", "out"),
+            "input_node": preset.get("input_node", ""),
+            "analysis": preset.get("analysis", "ac"),
+        }
+
+    @app.post("/api/simulate")
+    async def api_simulate(req: SimulateRequest) -> dict[str, Any]:
+        if not req.netlist or not req.netlist.strip():
+            raise HTTPException(status_code=400, detail="SPICE netlist cannot be empty.")
+
+        def _run_sim() -> dict[str, Any]:
+            validation = validate_netlist(req.netlist)
+            sim = run_spice_simulation(
+                netlist=req.netlist,
+                analysis_override=_clean_opt(req.analysis_override),
+                dll_override=config.ngspice_dll_path,
+                bin_override=config.ngspice_bin_path,
+            )
+            metrics = extract_metrics(
+                sim,
+                output_node=_clean_opt(req.output_node),
+                input_node=_clean_opt(req.input_node),
+                check_freq_hz=req.check_freq_hz,
+            )
+            chart_series = extract_chart_series(
+                sim,
+                output_node=_clean_opt(req.output_node),
+                input_node=_clean_opt(req.input_node),
+            )
+            return {
+                "ok": sim.ok,
+                "validation": validation,
+                "metrics": metrics,
+                "chart_series": chart_series,
+                "errors": sim.errors,
+            }
+
+        return await asyncio.to_thread(_run_sim)
+
+    @app.post("/api/eda/sanitize")
+    async def api_eda_sanitize(req: EdaSanitizeRequest) -> dict[str, Any]:
+        if not req.raw_netlist or not req.raw_netlist.strip():
+            raise HTTPException(status_code=400, detail="Raw netlist cannot be empty.")
+        return sanitize_eda_netlist(
+            raw_netlist=req.raw_netlist,
+            default_analysis=req.default_analysis,
+            inject_ac_if_missing=req.inject_ac_if_missing,
+        )
+
+    @app.post("/api/monte-carlo")
+    async def api_monte_carlo(req: MonteCarloRequest) -> dict[str, Any]:
+        if not req.netlist or not req.netlist.strip():
+            raise HTTPException(status_code=400, detail="SPICE netlist cannot be empty.")
+
+        def _run_mc() -> dict[str, Any]:
+            return run_monte_carlo(
+                netlist=req.netlist,
+                output_node=_clean_opt(req.output_node) or "out",
+                input_node=_clean_opt(req.input_node),
+                trials=req.trials,
+                r_tol_pct=req.r_tol_pct,
+                c_tol_pct=req.c_tol_pct,
+                l_tol_pct=req.l_tol_pct,
+                distribution=req.distribution,
+                spec_bounds=req.spec_bounds,
+                seed=req.seed,
+                max_workers=req.max_workers,
+                dll_override=config.ngspice_dll_path,
+                bin_override=config.ngspice_bin_path,
+            )
+
+        return await asyncio.to_thread(_run_mc)
+
+    @app.post("/api/sweep")
+    async def api_sweep(req: SweepRequest) -> dict[str, Any]:
+        if not req.netlist or not req.netlist.strip():
+            raise HTTPException(status_code=400, detail="SPICE netlist cannot be empty.")
+        target = _clean_opt(req.target)
+        if not target:
+            raise HTTPException(status_code=400, detail="Sweep target component or param is required.")
+
+        def _run_sw() -> dict[str, Any]:
+            try:
+                return run_parameter_sweep(
+                    netlist=req.netlist,
+                    target=target,
+                    values=req.values,
+                    start=_clean_opt(req.start),
+                    stop=_clean_opt(req.stop),
+                    steps=req.steps,
+                    scale=req.scale,
+                    output_node=_clean_opt(req.output_node) or "out",
+                    input_node=_clean_opt(req.input_node),
+                    max_workers=req.max_workers,
+                    dll_override=config.ngspice_dll_path,
+                    bin_override=config.ngspice_bin_path,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        return await asyncio.to_thread(_run_sw)
+
+    @app.post("/api/optimize")
+    async def api_optimize(req: OptimizeRequest) -> dict[str, Any]:
+        if not req.netlist or not req.netlist.strip():
+            raise HTTPException(status_code=400, detail="SPICE netlist cannot be empty.")
+        if not req.tunable_params or not req.objectives:
+            raise HTTPException(status_code=400, detail="Both tunable_params and objectives are required.")
+
+        def _run_opt() -> dict[str, Any]:
+            try:
+                return optimize_circuit_parameters(
+                    netlist=req.netlist,
+                    tunable_params=req.tunable_params,
+                    objectives=req.objectives,
+                    output_node=_clean_opt(req.output_node) or "out",
+                    input_node=_clean_opt(req.input_node),
+                    snap_e_series=req.snap_e_series,
+                    max_evals=req.max_evals,
+                    dll_override=config.ngspice_dll_path,
+                    bin_override=config.ngspice_bin_path,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+
+        return await asyncio.to_thread(_run_opt)
+
+    @app.post("/api/bom-diff")
+    async def api_bom_diff(req: BomDiffRequest) -> dict[str, Any]:
+        if not req.initial_netlist or not req.initial_netlist.strip():
+            raise HTTPException(status_code=400, detail="Initial netlist cannot be empty.")
+        if not req.final_netlist or not req.final_netlist.strip():
+            raise HTTPException(status_code=400, detail="Final netlist cannot be empty.")
+        return generate_bom_diff(
+            initial_netlist=req.initial_netlist,
+            final_netlist=req.final_netlist,
+            series=req.series or "E24",
+        )
+
+    @app.post("/api/agent/stream")
+    async def api_agent_stream(req: AgentStreamRequest) -> StreamingResponse:
+        if not req.netlist or not req.netlist.strip():
+            raise HTTPException(status_code=400, detail="SPICE netlist cannot be empty.")
+        if not req.goal or not req.goal.strip():
+            raise HTTPException(status_code=400, detail="Tuning goal cannot be empty.")
+
+        try:
+            prov = normalize_provider(req.provider or config.default_provider)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        runs_dir = _runs_root(config)
+
+        def _enrich_event(ev: dict[str, Any]) -> dict[str, Any]:
+            etype = ev.get("type")
+            if etype == "tool_result":
+                res = ev.get("result")
+                if isinstance(res, dict) and res.get("plot_file"):
+                    url = _to_plot_url(res.get("plot_file"), runs_dir)
+                    if url:
+                        ev = {**ev, "result": {**res, "plot_url": url}}
+            elif etype == "done":
+                iters = ev.get("iterations")
+                if isinstance(iters, list):
+                    enriched_iters = []
+                    for it in iters:
+                        if isinstance(it, dict) and it.get("plot_file"):
+                            url = _to_plot_url(it.get("plot_file"), runs_dir)
+                            enriched_iters.append({**it, "plot_url": url})
+                        else:
+                            enriched_iters.append(it)
+                    ev = {**ev, "iterations": enriched_iters}
+            return ev
+
+        def _worker() -> None:
+            def _on_event(ev: dict[str, Any]) -> None:
+                loop.call_soon_threadsafe(queue.put_nowait, _enrich_event(ev))
+
+            try:
+                agent = SpicePilotAgent(
+                    provider=prov,
+                    model=_clean_opt(req.model),
+                    api_key=_clean_opt(req.api_key),
+                    base_url=_clean_opt(req.base_url),
+                    config=config,
+                )
+                agent.run(
+                    netlist=req.netlist,
+                    goal=req.goal,
+                    output_node=_clean_opt(req.output_node) or "out",
+                    input_node=_clean_opt(req.input_node),
+                    max_steps=req.max_steps,
+                    e_series=req.e_series or "E24",
+                    on_event=_on_event,
+                )
+            except Exception as exc:
+                loop.call_soon_threadsafe(
+                    queue.put_nowait,
+                    {"type": "error", "error": str(exc)},
+                )
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
+
+        thread = threading.Thread(target=_worker, daemon=True, name=f"spicepilot-sse-{prov}")
+        thread.start()
+
+        async def _event_generator() -> AsyncIterator[str]:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+                    continue
+                if item is None:
+                    break
+                payload = json.dumps(item, ensure_ascii=False, default=str)
+                yield f"data: {payload}\n\n"
+
+        return StreamingResponse(
+            _event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/compare")
+    async def api_compare(req: CompareRequest) -> dict[str, Any]:
+        if not req.netlist or not req.netlist.strip():
+            raise HTTPException(status_code=400, detail="SPICE netlist cannot be empty.")
+        if not req.goal or not req.goal.strip():
+            raise HTTPException(status_code=400, detail="Tuning goal cannot be empty.")
+        if not req.providers:
+            raise HTTPException(status_code=400, detail="Select at least one provider to compare.")
+
+        # Deduplicate and normalize providers while preserving order
+        unique_providers: list[ProviderName] = []
+        for raw_p in req.providers:
+            try:
+                p = normalize_provider(raw_p)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if p not in unique_providers:
+                unique_providers.append(p)
+
+        runs_dir = _runs_root(config)
+
+        def _run_one(prov: ProviderName) -> dict[str, Any]:
+            model_override = _clean_opt((req.models or {}).get(prov))
+            try:
+                agent = SpicePilotAgent(
+                    provider=prov,
+                    model=model_override,
+                    config=config,
+                )
+                res = agent.run(
+                    netlist=req.netlist,
+                    goal=req.goal,
+                    output_node=_clean_opt(req.output_node) or "out",
+                    input_node=_clean_opt(req.input_node),
+                    max_steps=req.max_steps,
+                    e_series=req.e_series or "E24",
+                )
+                baseline_iter = res.iterations[0] if res.iterations else None
+                final_iter = res.iterations[-1] if res.iterations else None
+                enriched_iters = []
+                for it in res.iterations:
+                    url = _to_plot_url(it.get("plot_file"), runs_dir) if isinstance(it, dict) else None
+                    enriched_iters.append({**it, "plot_url": url} if url else it)
+
+                return {
+                    "ok": res.ok,
+                    "provider": res.provider,
+                    "model": res.model,
+                    "run_id": res.run_id,
+                    "steps_taken": res.steps_taken,
+                    "total_simulations": res.total_simulations,
+                    "simulations": res.total_simulations,
+                    "total_tokens": res.total_tokens,
+                    "elapsed_s": round(res.elapsed_s, 2),
+                    "baseline_metrics": baseline_iter.get("metrics") if baseline_iter else None,
+                    "metrics": final_iter.get("metrics") if final_iter else None,
+                    "baseline_chart_series": baseline_iter.get("chart_series") if baseline_iter else None,
+                    "chart_series": final_iter.get("chart_series") if final_iter else None,
+                    "final_netlist": res.final_netlist,
+                    "report_markdown": res.report_markdown,
+                    "iterations": enriched_iters,
+                    "error": res.error,
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "provider": prov,
+                    "model": model_override or config.providers[prov].model,
+                    "run_id": "",
+                    "steps_taken": 0,
+                    "total_simulations": 0,
+                    "simulations": 0,
+                    "total_tokens": 0,
+                    "elapsed_s": 0.0,
+                    "baseline_metrics": None,
+                    "metrics": None,
+                    "baseline_chart_series": None,
+                    "chart_series": None,
+                    "final_netlist": req.netlist,
+                    "report_markdown": "",
+                    "iterations": [],
+                    "error": str(exc),
+                }
+
+        def _run_all() -> list[dict[str, Any]]:
+            with ThreadPoolExecutor(max_workers=min(3, len(unique_providers))) as pool:
+                return list(pool.map(_run_one, unique_providers))
+
+        results = await asyncio.to_thread(_run_all)
+        return {
+            "ok": any(r["ok"] for r in results),
+            "goal": req.goal,
+            "output_node": _clean_opt(req.output_node) or "out",
+            "results": results,
+        }
+
+    @app.get("/api/runs/{run_id}/{filename}")
+    async def api_serve_run_artifact(run_id: str, filename: str) -> FileResponse:
+        if (
+            not _SAFE_SEGMENT_RE.match(run_id)
+            or not _SAFE_SEGMENT_RE.match(filename)
+            or ".." in run_id
+            or ".." in filename
+        ):
+            raise HTTPException(status_code=400, detail="Invalid artifact path.")
+
+        ext = Path(filename).suffix.lower()
+        if ext not in _ALLOWED_RUN_EXTS:
+            raise HTTPException(status_code=403, detail="File type not permitted.")
+
+        root = _runs_root(config)
+        target = (root / run_id / filename).resolve()
+        if not target.is_relative_to(root):
+            raise HTTPException(status_code=403, detail="Path traversal denied.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="Run artifact not found.")
+
+        media_map = {
+            ".png": "image/png",
+            ".cir": "text/plain; charset=utf-8",
+            ".md": "text/markdown; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+        }
+        return FileResponse(str(target), media_type=media_map.get(ext, "application/octet-stream"))
+
+    return app
+
+
+app = create_app()
