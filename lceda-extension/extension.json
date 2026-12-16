@@ -1,0 +1,73 @@
+{
+  "name": "spicepilot-lceda",
+  "uuid": "8f3c2d9a4b7e41f69c1a5e8d7b2f4019",
+  "displayName": "SpicePilot AI 辅助电路仿真",
+  "description": "基于一句话验证目标的嘉立创 EDA 原理图拓扑解析、SPICE 模型自动补全校验、极限温度/负载/容差边界搜索、根因器件高亮定位与参数修正闭环回写插件（支持 DeepSeek / GPT / Gemini）",
+  "version": "1.0.0",
+  "publisher": "SpicePilot",
+  "engines": {
+    "eda": ">=2.2.0"
+  },
+  "license": "MIT",
+  "categories": "Schematic",
+  "keywords": [
+    "SPICE",
+    "AI",
+    "ngspice",
+    "DeepSeek",
+    "GPT",
+    "Gemini",
+    "Circuit Simulation",
+    "Monte Carlo",
+    "Root Cause Analysis"
+  ],
+  "images": {
+    "logo": "./images/logo.png"
+  },
+  "entry": "./dist/index",
+  "dependentExtensions": {},
+  "headerMenus": {
+    "sch": [
+      {
+        "id": "spicepilotSchRoot",
+        "title": "SpicePilot AI仿真",
+        "menuItems": [
+          {
+            "id": "spicepilotOpenPanel",
+            "title": "打开 AI 闭环仿真与根因诊断面板",
+            "registerFn": "openSpicePilotPanel"
+          },
+          {
+            "id": "spicepilotQuickCapture",
+            "title": "一键读取当前原理图并启动仿真",
+            "registerFn": "quickCaptureAndSim"
+          },
+          {
+            "id": "spicepilotAbout",
+            "title": "本地桥接服务说明与关于",
+            "registerFn": "aboutSpicePilot"
+          }
+        ]
+      }
+    ],
+    "home": [
+      {
+        "id": "spicepilotHomeRoot",
+        "title": "SpicePilot AI仿真",
+        "menuItems": [
+          {
+            "id": "spicepilotHomeOpen",
+            "title": "打开 SpicePilot AI 仿真面板",
+            "registerFn": "openSpicePilotPanel"
+          },
+          {
+            "id": "spicepilotHomeAbout",
+            "title": "关于与桥接服务配置",
+            "registerFn": "aboutSpicePilot"
+          }
+        ]
+      }
+    ]
+  },
+  "activationEvents": {}
+}

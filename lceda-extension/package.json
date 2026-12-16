@@ -1,0 +1,10 @@
+{
+  "name": "spicepilot-lceda",
+  "version": "1.0.0",
+  "description": "SpicePilot official extension for EasyEDA Pro / 嘉立创 EDA 专业版",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "python scripts/build_eext.py"
+  },
+  "license": "MIT"
+}

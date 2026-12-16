@@ -1,0 +1,1106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SpicePilot · 嘉立创 EDA 专业版 AI 辅助电路仿真插件</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --card: #162033;
+    --border: #25334d;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --cyan: #38bdf8;
+    --green: #34d399;
+    --amber: #f59e0b;
+    --red: #f87171;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.45;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 14px;
+    background: #0f172a;
+    border-bottom: 1px solid var(--border);
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; color: #f8fafc; }
+  .brand-badge { background: linear-gradient(135deg, #0284c7, #10b981); padding: 2px 7px; border-radius: 5px; font-size: 11px; color: #fff; }
+  .status-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 9px; border-radius: 999px; font-size: 11px;
+    background: var(--card); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { color: var(--green); border-color: rgba(52, 211, 153, 0.35); }
+  .pill.warn { color: var(--amber); border-color: rgba(245, 158, 11, 0.35); }
+  .pill.err { color: var(--red); border-color: rgba(248, 113, 113, 0.35); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+  .main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 370px 1fr;
+    gap: 10px;
+    padding: 10px;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .col {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .card-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #f1f5f9;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .btn {
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+  .btn:hover { border-color: var(--cyan); background: #1e2d47; }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary { background: linear-gradient(135deg, #0284c7, #2563eb); border-color: #38bdf8; color: #fff; }
+  .btn-green { background: linear-gradient(135deg, #059669, #10b981); border-color: #34d399; color: #fff; }
+  .btn-amber { background: linear-gradient(135deg, #b45309, #d97706); border-color: #f59e0b; color: #fff; }
+  .btn-purple { background: linear-gradient(135deg, #6d28d9, #7c3aed); border-color: #a78bfa; color: #fff; }
+  .btn-xs { padding: 3px 7px; font-size: 11px; border-radius: 5px; }
+
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  label { font-size: 11px; color: var(--muted); display: block; margin-bottom: 3px; }
+  input, select, textarea {
+    width: 100%;
+    background: #0b1222;
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  textarea { resize: vertical; font-family: "Cascadia Code", Consolas, monospace; }
+  textarea.goal-box { font-family: inherit; min-height: 62px; }
+
+  .kpi-box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .kpi-label { font-size: 11px; color: var(--muted); }
+  .kpi-val { font-size: 16px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
+  .kpi-sub { font-size: 11px; color: var(--cyan); margin-top: 2px; }
+  .kpi-box.pass { border-color: rgba(52, 211, 153, 0.45); }
+  .kpi-box.fail { border-color: rgba(248, 113, 113, 0.5); }
+
+  canvas {
+    width: 100%;
+    height: 220px;
+    background: #0d1526;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    display: block;
+  }
+
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  .tab {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    padding: 4px 10px; border-radius: 6px; font-size: 12px; cursor: pointer; font-weight: 600;
+  }
+  .tab.active { background: var(--card); border-color: var(--cyan); color: #f8fafc; }
+  .tab-pane { display: none; flex-direction: column; gap: 8px; }
+  .tab-pane.active { display: flex; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 6px 7px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { color: var(--muted); font-weight: 600; background: #0f172a; }
+  .tag {
+    display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700;
+  }
+  .tag-red { background: rgba(248, 113, 113, 0.18); color: #fca5a5; }
+  .tag-amber { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+  .tag-green { background: rgba(52, 211, 153, 0.18); color: #6ee7b7; }
+  .tag-cyan { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+
+  .log-box {
+    background: #080d1a;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    font-size: 11px;
+    max-height: 210px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    color: #cbd5e1;
+  }
+
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78);
+    display: none; align-items: center; justify-content: center; z-index: 99;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    width: 460px; max-width: 94vw; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="brand-badge">嘉立创 EDA 原生插件</span>
+      <span>SpicePilot AI 辅助电路仿真</span>
+    </div>
+    <div class="status-row">
+      <span id="edaStatus" class="pill warn"><span class="dot"></span>检测嘉立创 EDA 环境中...</span>
+      <span id="bridgeStatus" class="pill warn"><span class="dot"></span>连接本地桥接中...</span>
+      <button id="btnOpenConfig" class="btn btn-xs">⚙ 模型配置 (DS/GPT/Gemini)</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <!-- Left Column: Schematic Capture, Model Completion, Goal & Controls -->
+    <div class="col">
+      <div class="card">
+        <div class="card-title">
+          <span>① 嘉立创原理图拓扑采集</span>
+          <span id="docBadge" class="tag tag-cyan">未加载</span>
+        </div>
+        <div class="row">
+          <button id="btnCaptureEda" class="btn btn-primary" style="flex:1">📥 读取当前嘉立创原理图</button>
+          <select id="caseSelect" style="width: 155px;" title="加载内置嘉立创拓扑测试案例">
+            <option value="">内置嘉立创案例...</option>
+          </select>
+        </div>
+        <div id="modelNotice" class="log-box" style="max-height: 82px;">点击「读取当前嘉立创原理图」直读当前打开的原理图器件与引脚网络，或选择内置嘉立创原理图案例。</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>② 一句话验证目标与闭环配置</span>
+          <span id="analysisBadge" class="tag tag-green">AUTO</span>
+        </div>
+        <textarea id="goalInput" class="goal-box" placeholder="例：将滤波器的 -3dB 截止频率调至 1 kHz（±5%），搜索 -40°C~125°C 与 ±10% 容差边界并定位根因器件"></textarea>
+        <div class="grid2">
+          <div>
+            <label>AI 模型提供方</label>
+            <select id="providerSelect">
+              <option value="deepseek">DeepSeek (DS)</option>
+              <option value="openai">OpenAI (GPT)</option>
+              <option value="gemini">Google Gemini</option>
+            </select>
+          </div>
+          <div>
+            <label>标准器件系列</label>
+            <select id="eSeriesSelect">
+              <option value="E24" selected>E24 (5% 常用)</option>
+              <option value="E96">E96 (1% 精密)</option>
+              <option value="E12">E12</option>
+              <option value="none">不对齐</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid2">
+          <div>
+            <label>观测输出节点</label>
+            <input id="outNodeInput" value="vout" />
+          </div>
+          <div>
+            <label>参考输入节点</label>
+            <input id="inNodeInput" value="vin" />
+          </div>
+        </div>
+        <div class="row">
+          <button id="btnFullAnalyze" class="btn btn-primary" style="flex:1">🚀 极限边界搜索 & 根因定位</button>
+        </div>
+        <div class="grid2">
+          <button id="btnSciPyFix" class="btn btn-green">⚡ 闭环修正 (免 Key)</button>
+          <button id="btnAiFix" class="btn btn-purple">🤖 AI 闭环调参</button>
+        </div>
+      </div>
+
+      <div class="card" style="flex:1; min-height: 140px;">
+        <div class="card-title">
+          <span>③ 自动生成的 SPICE 网表（含补全模型）</span>
+          <button id="btnQuickSim" class="btn btn-xs">▶ 重跑仿真</button>
+        </div>
+        <textarea id="netlistInput" wrap="off" style="flex:1; min-height:110px; white-space:pre; overflow-x:auto;"></textarea>
+      </div>
+    </div>
+
+    <!-- Right Column: Boundaries, Canvas Waveform, RCA Highlight & Schematic Writeback -->
+    <div class="col">
+      <!-- Boundary Summary Cards -->
+      <div class="grid3">
+        <div id="kpiTemp" class="kpi-box">
+          <div class="kpi-label">极限温度边界 (-40~125°C)</div>
+          <div class="kpi-val" id="kpiTempVal">--</div>
+          <div class="kpi-sub" id="kpiTempSub">等待边界搜索</div>
+        </div>
+        <div id="kpiLoad" class="kpi-box">
+          <div class="kpi-label">极限负载边界</div>
+          <div class="kpi-val" id="kpiLoadVal">--</div>
+          <div class="kpi-sub" id="kpiLoadSub">自动识别负载器件</div>
+        </div>
+        <div id="kpiTol" class="kpi-box">
+          <div class="kpi-label">容差最坏角 & 当前指标</div>
+          <div class="kpi-val" id="kpiTolVal">--</div>
+          <div class="kpi-sub" id="kpiTolSub">R±5% / C±10% / L±10%</div>
+        </div>
+      </div>
+
+      <!-- Waveform / Bode Canvas -->
+      <div class="card">
+        <div class="card-title">
+          <span id="chartTitle">实时波形 / 波特图分析仪</span>
+          <div class="row">
+            <button id="btnHighlightTop" class="btn btn-xs btn-amber" disabled>🎯 高亮根因器件与网络</button>
+            <button id="btnWriteBack" class="btn btn-xs btn-green" disabled>✍️ 一键回写参数到嘉立创原理图</button>
+            <button id="btnExportZip" class="btn btn-xs btn-primary" disabled>📦 导出可复现工程 (.zip)</button>
+          </div>
+        </div>
+        <canvas id="waveCanvas"></canvas>
+      </div>
+
+      <!-- Tabbed RCA / Models / AI Log / BOM ECO -->
+      <div class="card" style="flex:1; min-height: 220px;">
+        <div class="tabs">
+          <button class="tab active" data-tab="rca">🎯 根因定位（器件 + 节点）</button>
+          <button class="tab" data-tab="models">🧩 SPICE 模型补全校验</button>
+          <button class="tab" data-tab="log">🤖 AI 闭环日志与报告</button>
+          <button class="tab" data-tab="bom">📦 参数回写与 BOM 变更</button>
+        </div>
+
+        <div id="pane-rca" class="tab-pane active" style="overflow-y:auto;">
+          <div id="rcaSummary" style="color:var(--amber); font-weight:600;">运行「极限边界搜索 & 根因定位」后，将展示各器件偏差贡献排名与敏感网络节点，并支持一键在嘉立创原理图画布中定位高亮。</div>
+          <table>
+            <thead>
+              <tr><th>排名</th><th>位号</th><th>贡献占比</th><th>关联网络</th><th>诊断建议</th><th>画布联动</th></tr>
+            </thead>
+            <tbody id="rcaCompBody"></tbody>
+          </table>
+          <div style="font-size:11px; color:var(--muted); margin-top:4px;">敏感网络节点定位：</div>
+          <div id="rcaNodeList" class="row"></div>
+        </div>
+
+        <div id="pane-models" class="tab-pane" style="overflow-y:auto;">
+          <table>
+            <thead>
+              <tr><th>位号</th><th>原理图型号</th><th>补全 SPICE 模型</th><th>匹配方式</th><th>说明</th></tr>
+            </thead>
+            <tbody id="modelBody">
+              <tr><td colspan="5" style="color:var(--muted);">读取原理图拓扑后自动检测并补全缺失的 SPICE 模型。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div id="pane-log" class="tab-pane" style="overflow-y:auto;">
+          <div id="aiLogBox" class="log-box">就绪。点击「⚡ 闭环修正」或「🤖 AI 闭环调参」观察实时物理闭环迭代过程。</div>
+        </div>
+
+        <div id="pane-bom" class="tab-pane" style="overflow-y:auto;">
+          <table>
+            <thead>
+              <tr><th>位号</th><th>图元 ID</th><th>原值</th><th>优化后值</th><th>变化%</th><th>推荐标准规格</th></tr>
+            </thead>
+            <tbody id="bomBody">
+              <tr><td colspan="6" style="color:var(--muted);">完成闭环参数修正后，将自动列出可回写至嘉立创原理图的器件清单。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bridge & Multi-Model Config Modal -->
+  <div id="configModal" class="modal-bg">
+    <div class="modal">
+      <div class="card-title">
+        <span>本地桥接与多模型配置 (DeepSeek / GPT / Gemini)</span>
+        <button id="btnCloseConfig" class="btn btn-xs">✕</button>
+      </div>
+      <div>
+        <label>SpicePilot 本地桥接地址（运行 start_lceda_bridge.bat）</label>
+        <input id="cfgBridgeUrl" value="http://127.0.0.1:18765" />
+      </div>
+      <div class="grid2">
+        <div>
+          <label>配置模型提供方</label>
+          <select id="cfgProvider">
+            <option value="deepseek">DeepSeek (DS)</option>
+            <option value="openai">OpenAI (GPT)</option>
+            <option value="gemini">Google Gemini</option>
+          </select>
+        </div>
+        <div>
+          <label>模型名称</label>
+          <input id="cfgModel" placeholder="deepseek-chat / gpt-4.1 / gemini-4-hydrogen" />
+        </div>
+      </div>
+      <div>
+        <label>API Key</label>
+        <input id="cfgApiKey" type="password" placeholder="sk-... 或 AIza..." />
+      </div>
+      <div>
+        <label>Base URL（可选，Gemini 直连留空）</label>
+        <input id="cfgBaseUrl" placeholder="https://api.deepseek.com" />
+      </div>
+      <div id="cfgMsg" style="font-size:11px; color:var(--cyan);"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button id="btnTestProvider" class="btn">🔌 测试连通性</button>
+        <button id="btnSaveProvider" class="btn btn-primary">💾 保存到桥接服务</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const EDA = (typeof window !== "undefined" && (window.eda || (window.parent && window.parent.eda))) || null;
+
+  const state = {
+    bridgeUrl: localStorage.getItem("spicepilot_bridge_url") || "http://127.0.0.1:18765",
+    topology: null,
+    componentMap: {},
+    modelCompletion: null,
+    initialNetlist: "",
+    currentNetlist: "",
+    specBounds: {},
+    tunableParams: [],
+    objectives: {},
+    baselineChart: null,
+    currentChart: null,
+    boundaryBefore: null,
+    boundaryAfter: null,
+    rcaResult: null,
+    latestChanges: [],
+    lastReportMd: "",
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function edaToast(msg) {
+    try {
+      if (EDA && EDA.sys_ToastMessage && typeof EDA.sys_ToastMessage.showMessage === "function") {
+        EDA.sys_ToastMessage.showMessage(msg, 2);
+      }
+    } catch (_e) {}
+  }
+
+  function appendLog(line) {
+    const box = $("aiLogBox");
+    box.textContent += (box.textContent ? "\n" : "") + line;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function updateEdaBadge() {
+    const el = $("edaStatus");
+    if (EDA && EDA.sch_PrimitiveComponent) {
+      el.className = "pill ok";
+      el.innerHTML = '<span class="dot"></span>已原生接入嘉立创 EDA 原理图';
+    } else {
+      el.className = "pill warn";
+      el.innerHTML = '<span class="dot"></span>离线预览模式（可用内置拓扑）';
+    }
+  }
+
+  async function apiFetch(path, options = {}) {
+    const url = state.bridgeUrl.replace(/\/+$/, "") + path;
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(`HTTP ${res.status}: ${txt.slice(0, 200)}`);
+    }
+    return res.json();
+  }
+
+  async function checkBridge() {
+    const el = $("bridgeStatus");
+    try {
+      const data = await apiFetch("/api/status");
+      const eng = data.engine || {};
+      el.className = "pill ok";
+      el.innerHTML = `<span class="dot"></span>桥接在线 · ${eng.backend || "ngspice"} (${eng.source || "local"})`;
+      await loadLcedaCases();
+    } catch (err) {
+      el.className = "pill err";
+      el.innerHTML = '<span class="dot"></span>桥接未启动 (请运行 start_lceda_bridge.bat)';
+    }
+  }
+
+  async function loadLcedaCases() {
+    try {
+      const data = await apiFetch("/api/lceda/cases");
+      const sel = $("caseSelect");
+      sel.innerHTML = '<option value="">内置嘉立创案例...</option>';
+      for (const c of data.cases || []) {
+        const opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = c.label;
+        sel.appendChild(opt);
+      }
+    } catch (_e) {}
+  }
+
+  // Official LCEDA Pro Schematic Topology Capture
+  async function captureCurrentSchematic() {
+    if (!EDA || !EDA.sch_PrimitiveComponent) {
+      $("modelNotice").textContent = "当前不在嘉立创 EDA 专业版原理图窗口中。请选择右侧下拉框中的「内置嘉立创案例」进行验证，或将 .eext 插件导入嘉立创 EDA 专业版使用！";
+      return;
+    }
+    $("modelNotice").textContent = "正在通过 eda.sch_PrimitiveComponent.getAll() 读取当前原理图拓扑...";
+    try {
+      const comps = await EDA.sch_PrimitiveComponent.getAll();
+      if (!comps || comps.length === 0) {
+        $("modelNotice").textContent = "当前原理图页面未检测到任何器件，请先打开一张原理图。";
+        return;
+      }
+      const captured = [];
+      for (const comp of comps) {
+        const primId = comp.getState_PrimitiveId ? comp.getState_PrimitiveId() : (comp.primitiveId || "");
+        const designator = comp.getState_Designator ? comp.getState_Designator() : (comp.designator || "");
+        const name = comp.getState_Name ? comp.getState_Name() : (comp.name || "");
+        const other = comp.getState_OtherProperty ? (comp.getState_OtherProperty() || {}) : (comp.otherProperty || {});
+        const value = other.Value || other.value || other.Resistance || other.Capacitance || other.Inductance || name || "";
+        const mpn = comp.getState_ManufacturerId ? comp.getState_ManufacturerId() : (other["Manufacturer Part"] || name || "");
+
+        const pinsOut = [];
+        try {
+          const pins = await EDA.sch_PrimitiveComponent.getAllPinsByPrimitiveId(primId);
+          for (const p of pins || []) {
+            pinsOut.push({
+              pinNumber: String(p.getState_PinNumber ? p.getState_PinNumber() : (p.pinNumber || "")),
+              pinName: String(p.getState_PinName ? p.getState_PinName() : (p.pinName || "")),
+              net: String(p.getState_Net ? p.getState_Net() : (p.net || "")),
+            });
+          }
+        } catch (_pinErr) {}
+
+        captured.push({
+          primitiveId: String(primId),
+          designator: String(designator),
+          name: String(name),
+          value: String(value),
+          manufacturerPart: String(mpn),
+          pins: pinsOut,
+        });
+      }
+
+      const topology = {
+        source: "lceda_pro_extension",
+        document_name: "Current_LCEDA_Schematic.esch",
+        components: captured,
+      };
+      edaToast(`已从嘉立创原理图采集 ${captured.length} 个器件，正在解析拓扑并补全模型...`);
+      await sendTopologyToBridge(topology);
+    } catch (err) {
+      $("modelNotice").textContent = "读取嘉立创原理图失败：" + err.message;
+    }
+  }
+
+  async function loadCaseById(caseId) {
+    if (!caseId) return;
+    $("modelNotice").textContent = `正在加载嘉立创原理图拓扑案例 ${caseId}...`;
+    const data = await apiFetch(`/api/lceda/cases/${encodeURIComponent(caseId)}`);
+    const topo = data.topology;
+    $("goalInput").value = topo.default_goal || "";
+    state.specBounds = topo.spec_bounds || {};
+    state.tunableParams = topo.tunable_params || [];
+    state.objectives = topo.objectives || {};
+    await sendTopologyToBridge(topo);
+  }
+
+  async function sendTopologyToBridge(topology) {
+    state.topology = topology;
+    const res = await apiFetch("/api/lceda/parse-topology", {
+      method: "POST",
+      body: JSON.stringify({
+        topology,
+        goal: $("goalInput").value,
+        input_node: topology.input_node || null,
+        output_node: topology.output_node || null,
+      }),
+    });
+
+    state.componentMap = res.component_map || {};
+    state.modelCompletion = res.model_completion || null;
+    state.initialNetlist = res.spice_netlist || "";
+    state.currentNetlist = res.spice_netlist || "";
+    $("netlistInput").value = state.currentNetlist;
+    $("outNodeInput").value = res.output_node || "vout";
+    $("inNodeInput").value = res.input_node || "vin";
+    $("docBadge").textContent = res.document_name || "已解析";
+    $("analysisBadge").textContent = (res.detected_analysis || "ac").toUpperCase();
+    $("modelNotice").textContent = (res.notes || ["拓扑解析完成"]).join("\n");
+    $("btnExportZip").disabled = false;
+
+    renderModelTable(res.model_completion);
+    await runQuickSimulate(true);
+  }
+
+  function renderModelTable(mc) {
+    const tbody = $("modelBody");
+    tbody.innerHTML = "";
+    const injected = (mc && mc.models_injected) || [];
+    const present = (mc && mc.models_present) || [];
+    if (!injected.length && !present.length) {
+      tbody.innerHTML = '<tr><td colspan="5" style="color:var(--green);">纯无源电路（R/C/L），无需外部有源 SPICE 模型，校验通过 ✓</td></tr>';
+      return;
+    }
+    for (const item of injected) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td><b>${item.designator}</b></td><td><code>${item.raw_model}</code></td><td><span class="tag tag-green">${item.resolved_model}</span></td><td>${item.match_reason}</td><td>${item.description}</td>`;
+      tbody.appendChild(tr);
+    }
+    for (const item of present) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td><b>${item.designator}</b></td><td><code>${item.model}</code></td><td><span class="tag tag-cyan">已有定义</span></td><td>existing</td><td>网表自带模型</td>`;
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function runQuickSimulate(asBaseline = false) {
+    state.currentNetlist = $("netlistInput").value;
+    const res = await apiFetch("/api/simulate", {
+      method: "POST",
+      body: JSON.stringify({
+        netlist: state.currentNetlist,
+        output_node: $("outNodeInput").value.trim() || "vout",
+        input_node: $("inNodeInput").value.trim() || null,
+      }),
+    });
+    if (asBaseline) state.baselineChart = res.chart_series;
+    state.currentChart = res.chart_series;
+    drawCanvas(state.currentChart, asBaseline ? null : state.baselineChart);
+
+    const prim = (res.metrics && res.metrics.primary) || {};
+    if (prim.analysis === "ac") {
+      $("kpiTolVal").textContent = prim.f_3db_hz ? `f-3dB=${formatFreq(prim.f_3db_hz)}` : `Gain=${prim.dc_gain_db}dB`;
+      $("kpiTolSub").textContent = `DC增益 ${prim.dc_gain_db} dB · 谐振峰 ${prim.peaking_db} dB`;
+    } else if (prim.analysis === "tran") {
+      $("kpiTolVal").textContent = `V=${prim.v_steady_mean_v}V · 纹波=${prim.ripple_mv}mV`;
+      $("kpiTolSub").textContent = `过冲 ${prim.overshoot_pct}% · 建立 ${prim.settling_time_us || "--"} us`;
+    }
+  }
+
+  function formatFreq(hz) {
+    if (hz >= 1e6) return (hz / 1e6).toFixed(2) + " MHz";
+    if (hz >= 1e3) return (hz / 1e3).toFixed(2) + " kHz";
+    return hz.toFixed(1) + " Hz";
+  }
+
+  // Full Boundary Search + Root-Cause Localization
+  async function runBoundaryAndRca() {
+    state.currentNetlist = $("netlistInput").value;
+    $("btnFullAnalyze").disabled = true;
+    $("rcaSummary").textContent = "正在并行执行极限温度 (-40~125°C)、极限负载与容差最坏角搜索及根因定位...";
+    try {
+      const res = await apiFetch("/api/lceda/analyze", {
+        method: "POST",
+        body: JSON.stringify({
+          netlist: state.currentNetlist,
+          output_node: $("outNodeInput").value.trim() || "vout",
+          input_node: $("inNodeInput").value.trim() || null,
+          spec_bounds: Object.keys(state.specBounds).length ? state.specBounds : null,
+          topology_map: state.componentMap,
+        }),
+      });
+      if (!state.boundaryBefore) state.boundaryBefore = res.boundaries;
+      state.boundaryAfter = res.boundaries;
+      state.rcaResult = res.rca;
+
+      renderBoundaryCards(res.boundaries);
+      renderRcaTable(res.rca);
+      $("btnHighlightTop").disabled = false;
+      $("btnExportZip").disabled = false;
+      switchTab("rca");
+      edaToast("极限边界搜索与根因定位完成！");
+    } catch (err) {
+      $("rcaSummary").textContent = "边界分析失败：" + err.message;
+    } finally {
+      $("btnFullAnalyze").disabled = false;
+    }
+  }
+
+  function renderBoundaryCards(b) {
+    const t = b.temperature || {};
+    $("kpiTemp").className = "kpi-box " + (t.passed_all ? "pass" : "fail");
+    $("kpiTempVal").textContent = t.passed_all
+      ? "全温区达标 ✓"
+      : (t.failure_threshold_c !== null && t.failure_threshold_c !== undefined ? `越界阈值 ${t.failure_threshold_c}°C` : `最差 ${t.worst_temp_c}°C`);
+    $("kpiTempSub").textContent = t.safe_range_c ? `安全温区 ${t.safe_range_c[0]}°C ~ ${t.safe_range_c[1]}°C` : "当前参数全温区未达标，需闭环修正";
+
+    const l = b.load || {};
+    $("kpiLoad").className = "kpi-box " + (!l.found ? "" : (l.passed_all ? "pass" : "fail"));
+    $("kpiLoadVal").textContent = !l.found
+      ? "未检出负载"
+      : (l.passed_all ? `${l.component} 全负载达标 ✓` : `越界 ${l.component}≈${l.failure_threshold_value || "异常"}`);
+    $("kpiLoadSub").textContent = l.safe_range ? `安全范围 ${l.safe_range[0]} ~ ${l.safe_range[1]}` : (l.found ? "需调整器件留出负载裕量" : "无 Rload 器件");
+
+    const tol = b.tolerance || {};
+    $("kpiTol").className = "kpi-box " + (tol.passed_worst_case ? "pass" : "fail");
+    $("kpiTolVal").textContent = tol.passed_worst_case ? "1x 容差最坏角通过 ✓" : "1x 容差最坏角越界 ✕";
+    $("kpiTolSub").textContent = `最大安全容差倍率: ${tol.max_safe_tol_scale}x`;
+  }
+
+  function renderRcaTable(rca) {
+    $("rcaSummary").textContent = "根因结论：" + (rca.summary_zh || "");
+    const tbody = $("rcaCompBody");
+    tbody.innerHTML = "";
+    for (const c of (rca.root_cause_components || []).slice(0, 6)) {
+      const tr = document.createElement("tr");
+      const badgeCls = c.contribution_pct >= 45 ? "tag-red" : (c.contribution_pct >= 20 ? "tag-amber" : "tag-cyan");
+      tr.innerHTML = `
+        <td>#${c.rank}</td>
+        <td><b>${c.designator}</b> <span style="color:var(--muted);font-size:11px;">(${c.value})</span></td>
+        <td><span class="tag ${badgeCls}">${c.contribution_pct}%</span></td>
+        <td><code>${(c.connected_nets || []).join(", ")}</code></td>
+        <td style="font-size:11px;">${c.suggested_fix_zh}</td>
+        <td><button class="btn btn-xs btn-amber btn-hl-row" data-pid="${c.primitive_id}" data-des="${c.designator}" data-nets="${(c.connected_nets || []).join(",")}">🎯 高亮</button></td>
+      `;
+      tbody.appendChild(tr);
+    }
+
+    const nodeDiv = $("rcaNodeList");
+    nodeDiv.innerHTML = "";
+    for (const n of (rca.critical_nodes || []).slice(0, 5)) {
+      const b = document.createElement("button");
+      b.className = "btn btn-xs";
+      b.innerHTML = `<span class="tag ${n.risk_level === "high" ? "tag-red" : "tag-amber"}">${n.net}</span> ${n.role} (${n.connected_components.join("/")})`;
+      b.addEventListener("click", () => highlightInSchematic([], [n.net], `网络节点 ${n.net}`));
+      nodeDiv.appendChild(b);
+    }
+  }
+
+  // Highlight Root-Cause Components & Nets on LCEDA Pro Canvas
+  async function highlightInSchematic(primitiveIds, nets, label = "根因器件") {
+    const validPids = (primitiveIds || []).filter((id) => id && !String(id).startsWith("sim_"));
+    if (!EDA || !EDA.sch_SelectControl) {
+      edaToast(`离线预览：将高亮 ${label} (IDs: ${primitiveIds.join(",")}, Nets: ${nets.join(",")})`);
+      appendLog(`[画布联动预览] 高亮 ${label} -> primitiveIds=${JSON.stringify(primitiveIds)}, nets=${JSON.stringify(nets)}`);
+      switchTab("log");
+      return;
+    }
+    try {
+      if (typeof EDA.sch_SelectControl.clearSelected === "function") {
+        await EDA.sch_SelectControl.clearSelected();
+      }
+      if (typeof EDA.sch_SelectControl.doCrossProbeSelect === "function") {
+        await EDA.sch_SelectControl.doCrossProbeSelect(validPids, [], nets || []);
+      }
+      edaToast(`已在嘉立创原理图画布中定位并高亮：${label}`);
+    } catch (err) {
+      edaToast("画布高亮调用异常：" + err.message);
+    }
+  }
+
+  // Deterministic SciPy Closed-Loop Fix (No API Key Needed)
+  async function runSciPyFix() {
+    state.currentNetlist = $("netlistInput").value;
+    $("btnSciPyFix").disabled = true;
+    appendLog("[闭环寻优] 启动 SciPy + ngspice 物理闭环自动寻优...");
+    switchTab("log");
+    try {
+      const res = await apiFetch("/api/optimize", {
+        method: "POST",
+        body: JSON.stringify({
+          netlist: state.currentNetlist,
+          tunable_params: state.tunableParams.length ? state.tunableParams : undefined,
+          objectives: Object.keys(state.objectives).length ? state.objectives : undefined,
+          output_node: $("outNodeInput").value.trim() || "vout",
+          input_node: $("inNodeInput").value.trim() || null,
+          snap_e_series: $("eSeriesSelect").value,
+          max_evals: 28,
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || "寻优失败");
+      state.currentNetlist = res.final_netlist;
+      $("netlistInput").value = res.final_netlist;
+      state.baselineChart = res.baseline_chart;
+      state.currentChart = res.final_chart;
+      drawCanvas(res.final_chart, res.baseline_chart);
+      appendLog(`[闭环寻优完成] 仿真次数=${res.evaluations} | Loss: ${res.baseline_loss} -> ${res.final_loss}`);
+      appendLog(`[器件变更] ${JSON.stringify(res.changes)}`);
+      await refreshBomDiff();
+      await runBoundaryAndRca();
+    } catch (err) {
+      appendLog("[寻优错误] " + err.message);
+    } finally {
+      $("btnSciPyFix").disabled = false;
+    }
+  }
+
+  // AI Agent Closed-Loop Fix (DeepSeek / GPT / Gemini via SSE)
+  async function runAiFix() {
+    state.currentNetlist = $("netlistInput").value;
+    $("btnAiFix").disabled = true;
+    $("aiLogBox").textContent = `[AI 闭环] 使用 ${$("providerSelect").value} 启动闭环调参...\n`;
+    switchTab("log");
+    try {
+      const url = state.bridgeUrl.replace(/\/+$/, "") + "/api/agent/stream";
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          netlist: state.currentNetlist,
+          goal: $("goalInput").value,
+          provider: $("providerSelect").value,
+          output_node: $("outNodeInput").value.trim() || "vout",
+          input_node: $("inNodeInput").value.trim() || null,
+          e_series: $("eSeriesSelect").value,
+          max_steps: 8,
+        }),
+      });
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split("\n\n");
+        buf = parts.pop() || "";
+        for (const chunk of parts) {
+          const line = chunk.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === "tool_start") {
+            appendLog(`Step ${ev.step} -> 调用工具 ${ev.tool}(${JSON.stringify(ev.arguments)})`);
+          } else if (ev.type === "tool_result") {
+            appendLog(`Step ${ev.step} <- 工具返回 OK`);
+          } else if (ev.type === "error") {
+            appendLog(`[错误] ${ev.error}`);
+          } else if (ev.type === "done") {
+            state.currentNetlist = ev.final_netlist || state.currentNetlist;
+            state.lastReportMd = ev.report_markdown || "";
+            $("netlistInput").value = state.currentNetlist;
+            appendLog("\n=== AI 工程诊断报告 ===\n" + state.lastReportMd);
+            await runQuickSimulate(false);
+            await refreshBomDiff();
+          }
+        }
+      }
+    } catch (err) {
+      appendLog("[AI 调用异常] " + err.message + "（请先点右上角「模型配置」填入 DeepSeek / GPT / Gemini 的 API Key）");
+    } finally {
+      $("btnAiFix").disabled = false;
+    }
+  }
+
+  async function refreshBomDiff() {
+    const bom = await apiFetch("/api/bom-diff", {
+      method: "POST",
+      body: JSON.stringify({
+        initial_netlist: state.initialNetlist,
+        final_netlist: state.currentNetlist,
+        series: $("eSeriesSelect").value === "none" ? "E24" : $("eSeriesSelect").value,
+      }),
+    });
+    state.latestChanges = bom.changed_rows || [];
+    const tbody = $("bomBody");
+    tbody.innerHTML = "";
+    for (const r of bom.rows || []) {
+      const meta = state.componentMap[r.designator] || {};
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td><b>${r.designator}</b></td>
+        <td><code>${meta.primitiveId || "-"}</code></td>
+        <td><code>${r.old_value}</code></td>
+        <td><b style="color:${r.changed ? "var(--green)" : "var(--muted)"}">${r.new_value}</b></td>
+        <td>${r.delta_pct !== null ? (r.delta_pct > 0 ? "+" : "") + r.delta_pct + "%" : "-"}</td>
+        <td style="font-size:11px;">${r.procurement_note}</td>
+      `;
+      tbody.appendChild(tr);
+    }
+    $("btnWriteBack").disabled = state.latestChanges.length === 0;
+  }
+
+  // Write Verified Component Values Back to Active LCEDA Pro Schematic
+  async function writeBackToSchematic() {
+    if (!state.latestChanges.length) return;
+    if (!EDA || !EDA.sch_PrimitiveComponent) {
+      const summary = state.latestChanges.map((c) => `${c.designator}: ${c.old_value} -> ${c.new_value}`).join("；");
+      appendLog(`[原理图回写预览] 待回写嘉立创原理图参数：${summary}`);
+      switchTab("log");
+      return;
+    }
+    let okCount = 0;
+    for (const ch of state.latestChanges) {
+      const meta = state.componentMap[ch.designator];
+      if (!meta || !meta.primitiveId || String(meta.primitiveId).startsWith("sim_")) continue;
+      try {
+        await EDA.sch_PrimitiveComponent.modify(meta.primitiveId, {
+          name: ch.new_value,
+          otherProperty: { Value: ch.new_value },
+        });
+        okCount += 1;
+      } catch (_err) {
+        try {
+          const comp = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
+          if (comp && typeof comp.toAsync === "function") {
+            const ac = comp.toAsync();
+            if (typeof ac.setState_Name === "function") ac.setState_Name(ch.new_value);
+            await ac.done();
+            okCount += 1;
+          }
+        } catch (_err2) {}
+      }
+    }
+    edaToast(`已成功将 ${okCount} 个闭环验证器件参数回写至嘉立创原理图！`);
+    appendLog(`[原理图回写成功] 已将 ${okCount} 个器件参数同步更新到嘉立创 EDA 画布。`);
+  }
+
+  async function exportReproducibleZip() {
+    $("btnExportZip").disabled = true;
+    try {
+      const res = await apiFetch("/api/lceda/export-project", {
+        method: "POST",
+        body: JSON.stringify({
+          project_name: (state.topology && state.topology.document_name) || "lceda_project",
+          initial_netlist: state.initialNetlist,
+          final_netlist: state.currentNetlist,
+          goal: $("goalInput").value,
+          output_node: $("outNodeInput").value.trim() || "vout",
+          input_node: $("inNodeInput").value.trim() || null,
+          topology: state.topology,
+          model_completion: state.modelCompletion,
+          boundary_before: state.boundaryBefore,
+          boundary_after: state.boundaryAfter,
+          rca_result: state.rcaResult,
+          report_markdown: state.lastReportMd,
+          e_series: $("eSeriesSelect").value === "none" ? "E24" : $("eSeriesSelect").value,
+        }),
+      });
+      const dlUrl = state.bridgeUrl.replace(/\/+$/, "") + res.download_url;
+      appendLog(`[工程包已导出] ${res.zip_path} (含 ${res.files.join(", ")})`);
+      switchTab("log");
+      window.open(dlUrl, "_blank");
+      edaToast(`可复现仿真工程包已生成：${res.zip_filename}`);
+    } catch (err) {
+      appendLog("[导出失败] " + err.message);
+    } finally {
+      $("btnExportZip").disabled = false;
+    }
+  }
+
+  // Crisp HiDPI Canvas Renderer (AC Bode / Transient Overlay)
+  function drawCanvas(series, baseline) {
+    const canvas = $("waveCanvas");
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth || 680;
+    const h = canvas.clientHeight || 220;
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    if (!series || series.kind === "none") {
+      ctx.fillStyle = "#64748b";
+      ctx.fillText("暂无仿真波形", w / 2 - 40, h / 2);
+      return;
+    }
+
+    const padL = 52, padR = 28, padT = 18, padB = 28;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const isAc = series.kind === "ac";
+    const xs = isAc ? series.frequency_hz : series.time_s;
+    const ys = isAc ? series.magnitude_db : series.voltage_v;
+    const bys = baseline && baseline.kind === series.kind ? (isAc ? baseline.magnitude_db : baseline.voltage_v) : null;
+
+    const allY = bys ? ys.concat(bys) : ys;
+    let yMin = Math.min(...allY), yMax = Math.max(...allY);
+    if (Math.abs(yMax - yMin) < 1e-6) { yMin -= 1; yMax += 1; }
+    const padY = (yMax - yMin) * 0.1;
+    yMin -= padY; yMax += padY;
+
+    const xMin = isAc ? Math.log10(Math.max(xs[0], 1e-3)) : xs[0];
+    const xMax = isAc ? Math.log10(Math.max(xs[xs.length - 1], 1e-2)) : xs[xs.length - 1];
+    const mapX = (x) => padL + (((isAc ? Math.log10(Math.max(x, 1e-3)) : x) - xMin) / Math.max(xMax - xMin, 1e-12)) * pw;
+    const mapY = (y) => padT + (1 - (y - yMin) / (yMax - yMin)) * ph;
+
+    // Grid
+    ctx.strokeStyle = "rgba(148,163,184,0.16)";
+    ctx.lineWidth = 1;
+    ctx.font = "10px Consolas, monospace";
+    ctx.fillStyle = "#94a3b8";
+    for (let i = 0; i <= 4; i++) {
+      const gy = padT + (ph * i) / 4;
+      const val = yMax - ((yMax - yMin) * i) / 4;
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
+      ctx.fillText(val.toFixed(1) + (isAc ? "dB" : "V"), 4, gy + 3);
+    }
+
+    // Baseline dashed curve
+    if (bys && baseline) {
+      const bxs = isAc ? baseline.frequency_hz : baseline.time_s;
+      ctx.strokeStyle = "#94a3b8";
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      bxs.forEach((x, idx) => {
+        const px = mapX(x), py = mapY(bys[idx]);
+        if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Active curve
+    ctx.strokeStyle = isAc ? "#38bdf8" : "#34d399";
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    xs.forEach((x, idx) => {
+      const px = mapX(x), py = mapY(ys[idx]);
+      if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    // X-axis end labels
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(isAc ? formatFreq(xs[0]) : `${(xs[0] * 1000).toFixed(2)}ms`, padL, h - 8);
+    const endLabel = isAc ? formatFreq(xs[xs.length - 1]) : `${(xs[xs.length - 1] * 1000).toFixed(2)}ms`;
+    ctx.fillText(endLabel, w - padR - ctx.measureText(endLabel).width, h - 8);
+    $("chartTitle").textContent = isAc
+      ? `AC 波特幅频曲线 · V(${series.output_node})` + (bys ? "（虚线=优化前 / 实线=优化后）" : "")
+      : `TRAN 瞬态波形 · V(${series.output_node})` + (bys ? "（虚线=优化前 / 实线=优化后）" : "");
+  }
+
+  function switchTab(name) {
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+    document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${name}`));
+  }
+
+  // Event bindings (no inline onclick)
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+  $("btnCaptureEda").addEventListener("click", captureCurrentSchematic);
+  $("caseSelect").addEventListener("change", (e) => loadCaseById(e.target.value));
+  $("btnQuickSim").addEventListener("click", () => runQuickSimulate(false));
+  $("btnFullAnalyze").addEventListener("click", runBoundaryAndRca);
+  $("btnSciPyFix").addEventListener("click", runSciPyFix);
+  $("btnAiFix").addEventListener("click", runAiFix);
+  $("btnWriteBack").addEventListener("click", writeBackToSchematic);
+  $("btnExportZip").addEventListener("click", exportReproducibleZip);
+  $("btnHighlightTop").addEventListener("click", () => {
+    if (!state.rcaResult || !state.rcaResult.highlight_targets) return;
+    const h = state.rcaResult.highlight_targets;
+    highlightInSchematic(h.primitive_ids, h.nets, h.designators.join(" / "));
+  });
+  $("rcaCompBody").addEventListener("click", (e) => {
+    const btn = e.target.closest(".btn-hl-row");
+    if (!btn) return;
+    const nets = btn.dataset.nets ? btn.dataset.nets.split(",").filter(Boolean) : [];
+    highlightInSchematic([btn.dataset.pid], nets, btn.dataset.des);
+  });
+
+  // Config Modal
+  $("btnOpenConfig").addEventListener("click", () => {
+    $("cfgBridgeUrl").value = state.bridgeUrl;
+    $("cfgProvider").value = $("providerSelect").value;
+    $("cfgMsg").textContent = "";
+    $("configModal").classList.add("open");
+  });
+  $("btnCloseConfig").addEventListener("click", () => $("configModal").classList.remove("open"));
+  $("btnSaveProvider").addEventListener("click", async () => {
+    state.bridgeUrl = $("cfgBridgeUrl").value.trim() || "http://127.0.0.1:18765";
+    localStorage.setItem("spicepilot_bridge_url", state.bridgeUrl);
+    try {
+      await apiFetch("/api/config/provider", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: $("cfgProvider").value,
+          api_key: $("cfgApiKey").value || undefined,
+          base_url: $("cfgBaseUrl").value || undefined,
+          model: $("cfgModel").value || undefined,
+          save_env: true,
+        }),
+      });
+      $("cfgMsg").textContent = "已保存并同步到本地桥接服务！";
+      await checkBridge();
+    } catch (err) {
+      $("cfgMsg").textContent = "保存失败：" + err.message;
+    }
+  });
+  $("btnTestProvider").addEventListener("click", async () => {
+    $("cfgMsg").textContent = "正在测试连通性...";
+    try {
+      const res = await apiFetch("/api/config/test", {
+        method: "POST",
+        body: JSON.stringify({
+          provider: $("cfgProvider").value,
+          api_key: $("cfgApiKey").value || undefined,
+          base_url: $("cfgBaseUrl").value || undefined,
+          model: $("cfgModel").value || undefined,
+        }),
+      });
+      $("cfgMsg").textContent = res.ok ? `连通成功 (${res.latency_ms}ms): ${res.reply}` : `失败: ${res.error}`;
+    } catch (err) {
+      $("cfgMsg").textContent = "请求失败：" + err.message;
+    }
+  });
+
+  // Boot
+  updateEdaBadge();
+  checkBridge().then(() => {
+    const qs = new URLSearchParams(window.location.search);
+    if (qs.get("autocapture") === "1" && EDA && EDA.sch_PrimitiveComponent) {
+      captureCurrentSchematic();
+    }
+  });
+})();
+</script>
+</body>
+</html>
