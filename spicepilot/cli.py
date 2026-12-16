@@ -1072,5 +1072,198 @@ def import_eda(
         console.print(Panel(res["cleaned_netlist"].rstrip(), title="Cleaned Netlist", border_style="dim"))
 
 
+@app.command()
+def bridge(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for LCEDA Pro local bridge."),
+    port: int = typer.Option(18765, "--port", "-p", help="Bind port for LCEDA Pro local bridge (default 18765)."),
+) -> None:
+    """Start the local SpicePilot bridge daemon for the 嘉立创 EDA 专业版 (.eext) extension."""
+    import uvicorn
+
+    eng = detect_ngspice_engine()
+    console.print(
+        Panel(
+            f"[bold green]SpicePilot 嘉立创 EDA 本地桥接服务已启动[/bold green]\n"
+            f"• 桥接地址: [cyan]http://{host}:{port}[/cyan]\n"
+            f"• 仿真引擎: [bold]{eng.backend}[/bold] ({eng.source}) -> {eng.path or 'none'}\n"
+            f"• 插件安装包: [bold]lceda-extension/dist/spicepilot-lceda.eext[/bold]\n"
+            f"• 嘉立创操作: 打开嘉立创 EDA 专业版原理图 → 顶部菜单 [bold cyan]「SpicePilot AI仿真」[/bold cyan]",
+            title="SpicePilot LCEDA Pro Bridge",
+            border_style="cyan",
+        )
+    )
+    uvicorn.run("spicepilot.web.app:app", host=host, port=port, reload=False)
+
+
+@app.command()
+def lceda(
+    case_or_file: str = typer.Argument(
+        ...,
+        help="Built-in LCEDA case name (case1_rc_filter_sch / case2_lm358_amp_sch / case3_buck_filter_sch) or JSON/.epro file path.",
+    ),
+    goal: Optional[str] = typer.Option(None, "--goal", "-g", help="Optional one-sentence verification goal override."),
+    mode: str = typer.Option(
+        "scipy",
+        "--mode",
+        "-m",
+        help="Closed-loop fix mode: 'scipy' (no API key required) or 'ai' (DeepSeek/GPT/Gemini).",
+    ),
+    provider: Optional[str] = typer.Option(None, "--provider", "-p", help="AI provider when --mode ai (deepseek/openai/gemini)."),
+    e_series: str = typer.Option("E24", "--e-series", help="Preferred standard component series (E12/E24/E96)."),
+    export_dir: Path = typer.Option(Path("runs"), "--export-dir", help="Directory to export reproducible simulation project & ZIP."),
+) -> None:
+    """Run full LCEDA Pro closed-loop verification: topology parse -> model completion -> boundary search -> RCA -> fix -> reproducible ZIP."""
+    from spicepilot.spice.boundary_rca import (
+        export_reproducible_project,
+        localize_root_cause,
+        search_failure_boundaries,
+    )
+    from spicepilot.spice.lceda_topology import load_lceda_file, topology_to_spice
+
+    cfg = load_config()
+    p = Path(case_or_file)
+    if not p.is_file():
+        cand = Path(__file__).resolve().parents[1] / "examples" / "lceda" / f"{Path(case_or_file).stem}.json"
+        if not cand.is_file():
+            console.print(f"[bold red]Error:[/bold red] LCEDA schematic file/case not found: {case_or_file}")
+            raise typer.Exit(code=1)
+        p = cand
+
+    topo = load_lceda_file(p)
+    active_goal = goal or topo.get("default_goal", "验证电路指标并搜索极限边界")
+    conv = topology_to_spice(topo, goal=active_goal)
+    if not conv.get("ok"):
+        console.print(f"[bold red]Topology conversion failed:[/bold red] {conv}")
+        raise typer.Exit(code=1)
+
+    console.print(
+        Panel(
+            f"[bold]文档:[/bold] {conv['document_name']}\n"
+            f"[bold]目标:[/bold] {active_goal}\n"
+            f"[bold]工况:[/bold] {conv['detected_analysis'].upper()} | 输出节点: `{conv['output_node']}` | 输入节点: `{conv['input_node']}`\n"
+            f"[bold]自动补全模型:[/bold] "
+            + (
+                ", ".join(
+                    f"{x['designator']}:{x['raw_model']}->{x['resolved_model']}"
+                    for x in conv["model_completion"]["models_injected"]
+                )
+                or "纯无源器件，无需补全"
+            ),
+            title="① 嘉立创原理图拓扑解析与模型自动补全",
+            border_style="cyan",
+        )
+    )
+
+    init_net = conv["spice_netlist"]
+    spec_bounds = topo.get("spec_bounds") or {}
+    out_node = conv["output_node"]
+    in_node = conv["input_node"]
+
+    # Step 2: Baseline boundary search + RCA
+    console.print("[cyan]② 正在执行基线极限温度/负载/容差边界搜索与根因定位...[/cyan]")
+    b_before = search_failure_boundaries(
+        init_net,
+        spec_bounds=spec_bounds,
+        output_node=out_node,
+        input_node=in_node,
+        dll_override=cfg.ngspice_dll_path,
+        bin_override=cfg.ngspice_bin_path,
+    )
+    rca_before = localize_root_cause(init_net, b_before, spec_bounds, topology_map=conv["component_map"])
+    console.print(f"  [yellow]基线诊断:[/yellow] {rca_before['summary_zh']}")
+    console.print(f"  [yellow]画布高亮目标:[/yellow] {rca_before['highlight_targets']}")
+
+    # Step 3: Closed-loop parameter fix
+    final_net = init_net
+    report_md = ""
+    if mode.lower() == "ai":
+        console.print(f"[magenta]③ 启动 AI 闭环修正 ({provider or cfg.default_provider})...[/magenta]")
+        sp_agent = SpicePilotAgent(provider=provider, config=cfg)
+        ag_res = sp_agent.run(
+            netlist=init_net,
+            goal=active_goal,
+            output_node=out_node,
+            input_node=in_node,
+            e_series=e_series,
+        )
+        final_net = ag_res.final_netlist
+        report_md = ag_res.report_markdown
+    else:
+        console.print(f"[green]③ 启动 SciPy + ngspice 物理闭环自动寻优 ({e_series})...[/green]")
+        t_params = topo.get("tunable_params") or []
+        objs = topo.get("objectives") or {}
+        if t_params and objs:
+            opt = optimize_circuit_parameters(
+                netlist=init_net,
+                tunable_params=t_params,
+                objectives=objs,
+                output_node=out_node,
+                input_node=in_node,
+                snap_e_series=e_series,
+                max_evals=28,
+                dll_override=cfg.ngspice_dll_path,
+                bin_override=cfg.ngspice_bin_path,
+            )
+            if opt.get("ok"):
+                final_net = opt["final_netlist"]
+                console.print(
+                    f"  [green]寻优收敛:[/green] evals={opt['evaluations']} | "
+                    f"loss {opt['baseline_loss']} -> {opt['final_loss']} | changes={opt['changes']}"
+                )
+
+    # Step 4: Post-fix boundary re-verification + RCA
+    console.print("[cyan]④ 正在对修正后电路复测极限温度/负载/容差边界...[/cyan]")
+    b_after = search_failure_boundaries(
+        final_net,
+        spec_bounds=spec_bounds,
+        output_node=out_node,
+        input_node=in_node,
+        dll_override=cfg.ngspice_dll_path,
+        bin_override=cfg.ngspice_bin_path,
+    )
+    rca_after = localize_root_cause(final_net, b_after, spec_bounds, topology_map=conv["component_map"])
+
+    tbl = Table(title="闭环修正前后对比", show_header=True)
+    tbl.add_column("项目", style="bold")
+    tbl.add_column("修正前 (Baseline)")
+    tbl.add_column("修正后 (Tuned)", style="green")
+    tbl.add_row("标称达标", str(b_before["nominal"]["passed"]), str(b_after["nominal"]["passed"]))
+    tbl.add_row("安全温区 (°C)", str(b_before["temperature"]["safe_range_c"]), str(b_after["temperature"]["safe_range_c"]))
+    tbl.add_row("温度越界阈值 (°C)", str(b_before["temperature"]["failure_threshold_c"]), str(b_after["temperature"]["failure_threshold_c"]))
+    tbl.add_row("负载安全范围", str(b_before["load"].get("safe_range")), str(b_after["load"].get("safe_range")))
+    tbl.add_row("1x 容差最坏角", str(b_before["tolerance"]["passed_worst_case"]), str(b_after["tolerance"]["passed_worst_case"]))
+    console.print(tbl)
+
+    # Step 5: Export reproducible project package (.zip)
+    exp = export_reproducible_project(
+        output_dir=export_dir,
+        project_name=p.stem,
+        initial_netlist=init_net,
+        final_netlist=final_net,
+        goal=active_goal,
+        output_node=out_node,
+        input_node=in_node,
+        topology=topo,
+        model_completion=conv["model_completion"],
+        boundary_before=b_before,
+        boundary_after=b_after,
+        rca_result=rca_after,
+        report_markdown=report_md,
+        e_series=e_series,
+        dll_override=cfg.ngspice_dll_path,
+        bin_override=cfg.ngspice_bin_path,
+    )
+    console.print(
+        Panel(
+            f"[bold green]可复现仿真工程包已交付[/bold green]\n"
+            f"• 工程目录: [cyan]{Path(exp['project_dir']).resolve()}[/cyan]\n"
+            f"• 压缩包:   [cyan]{Path(exp['zip_path']).resolve()}[/cyan]\n"
+            f"• 包含文件: {', '.join(exp['files'])}",
+            title="⑤ 可复现仿真工程与关键波形交付",
+            border_style="green",
+        )
+    )
+
+
 if __name__ == "__main__":
     app()

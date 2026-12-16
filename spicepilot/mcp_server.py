@@ -17,8 +17,15 @@ from spicepilot.spice.analysis import (
     run_parameter_sweep,
 )
 from spicepilot.spice.backend import detect_ngspice_engine, run_spice_simulation
+from spicepilot.spice.boundary_rca import (
+    export_reproducible_project,
+    localize_root_cause,
+    search_failure_boundaries,
+)
 from spicepilot.spice.eda_bridge import generate_bom_diff, sanitize_eda_netlist
+from spicepilot.spice.lceda_topology import topology_to_spice
 from spicepilot.spice.metrics import extract_metrics
+from spicepilot.spice.model_library import resolve_and_complete_models
 from spicepilot.spice.parser import (
     nearest_e_series,
     parse_eng_value,
@@ -300,6 +307,86 @@ def spice_bom_diff(
         initial_netlist=initial_netlist,
         final_netlist=final_netlist,
         series=series,
+    )
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_complete_models(netlist: str) -> str:
+    """Auto-detect missing SPICE device models (Op-Amps, Diodes, BJTs, MOSFETs, LDOs), inject verified models, and validate."""
+    return json.dumps(resolve_and_complete_models(netlist), ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_parse_lceda_topology(
+    topology_json: str,
+    goal: str = "",
+    output_node: str = "",
+    input_node: str = "",
+) -> str:
+    """Parse 嘉立创 EDA Pro schematic topology JSON into a model-completed, ngspice-ready SPICE netlist."""
+    try:
+        topo = json.loads(topology_json)
+    except json.JSONDecodeError as exc:
+        return json.dumps({"ok": False, "error": f"Invalid topology_json: {exc}"}, ensure_ascii=False)
+    res = topology_to_spice(
+        topology=topo,
+        goal=goal,
+        output_net=output_node or None,
+        input_net=input_node or None,
+    )
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_boundary_rca(
+    netlist: str,
+    spec_bounds_json: str,
+    output_node: str = "out",
+    input_node: str = "",
+    r_tol_pct: float = 5.0,
+    c_tol_pct: float = 10.0,
+    l_tol_pct: float = 10.0,
+) -> str:
+    """Search extreme temperature (-40~125°C), load, and tolerance boundaries and localize root-cause components & network nodes."""
+    try:
+        spec_bounds = json.loads(spec_bounds_json)
+    except json.JSONDecodeError as exc:
+        return json.dumps({"ok": False, "error": f"Invalid spec_bounds_json: {exc}"}, ensure_ascii=False)
+    bounds = search_failure_boundaries(
+        netlist=netlist,
+        spec_bounds=spec_bounds,
+        output_node=output_node or "out",
+        input_node=input_node or None,
+        r_tol_pct=r_tol_pct,
+        c_tol_pct=c_tol_pct,
+        l_tol_pct=l_tol_pct,
+    )
+    if not bounds.get("ok"):
+        return json.dumps(bounds, ensure_ascii=False)
+    rca = localize_root_cause(netlist=netlist, boundary_result=bounds, spec_bounds=spec_bounds)
+    return json.dumps({"ok": True, "boundaries": bounds, "rca": rca}, ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_export_reproducible(
+    project_name: str,
+    initial_netlist: str,
+    final_netlist: str,
+    goal: str,
+    output_node: str = "out",
+    input_node: str = "",
+    output_dir: str = "runs",
+) -> str:
+    """Export a self-contained reproducible simulation project folder & ZIP archive with waveforms, BOM ECO, and reproduce.py."""
+    res = export_reproducible_project(
+        output_dir=Path(output_dir),
+        project_name=project_name,
+        initial_netlist=initial_netlist,
+        final_netlist=final_netlist,
+        goal=goal,
+        output_node=output_node or "out",
+        input_node=input_node or None,
     )
     return json.dumps(res, ensure_ascii=False)
 

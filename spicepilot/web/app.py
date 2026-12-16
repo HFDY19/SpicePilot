@@ -30,8 +30,15 @@ from spicepilot.spice.analysis import (
     run_parameter_sweep,
 )
 from spicepilot.spice.backend import detect_ngspice_engine, run_spice_simulation
+from spicepilot.spice.boundary_rca import (
+    export_reproducible_project,
+    localize_root_cause,
+    search_failure_boundaries,
+)
 from spicepilot.spice.eda_bridge import generate_bom_diff, sanitize_eda_netlist
+from spicepilot.spice.lceda_topology import load_lceda_file, topology_to_spice
 from spicepilot.spice.metrics import extract_metrics
+from spicepilot.spice.model_library import resolve_and_complete_models
 from spicepilot.spice.parser import validate_netlist
 from spicepilot.spice.plotter import extract_chart_series
 from spicepilot.tools.registry import list_example_circuits, load_example_circuit
@@ -100,7 +107,9 @@ EXAMPLE_PRESETS: dict[str, dict[str, str]] = {
 }
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_ALLOWED_RUN_EXTS = {".png", ".cir", ".md", ".json"}
+_ALLOWED_RUN_EXTS = {".png", ".cir", ".md", ".json", ".zip", ".csv"}
+LCEDA_CASES_DIR = PROJECT_ROOT / "examples" / "lceda"
+LCEDA_PANEL_HTML = PROJECT_ROOT / "lceda-extension" / "iframe" / "panel.html"
 
 
 # ---------------------------------------------------------------------------
@@ -791,8 +800,166 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
             ".cir": "text/plain; charset=utf-8",
             ".md": "text/markdown; charset=utf-8",
             ".json": "application/json; charset=utf-8",
+            ".zip": "application/zip",
+            ".csv": "text/csv; charset=utf-8",
         }
         return FileResponse(str(target), media_type=media_map.get(ext, "application/octet-stream"))
+
+    # ------------------------------------------------------------------
+    # LCEDA Pro (.eext) Native Extension Bridge Endpoints
+    # ------------------------------------------------------------------
+    @app.get("/lceda-panel")
+    async def serve_lceda_panel() -> FileResponse:
+        if not LCEDA_PANEL_HTML.is_file():
+            raise HTTPException(status_code=404, detail="LCEDA panel HTML not found.")
+        return FileResponse(str(LCEDA_PANEL_HTML), media_type="text/html; charset=utf-8")
+
+    @app.get("/api/lceda/cases")
+    async def api_lceda_cases() -> dict[str, Any]:
+        cases: list[dict[str, Any]] = []
+        if LCEDA_CASES_DIR.is_dir():
+            for p in sorted(LCEDA_CASES_DIR.glob("*.json")):
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    cases.append(
+                        {
+                            "id": p.stem,
+                            "filename": p.name,
+                            "label": data.get("title") or p.stem,
+                            "document_name": data.get("document_name", p.name),
+                            "analysis_mode": data.get("analysis_mode", "ac"),
+                            "default_goal": data.get("default_goal", ""),
+                        }
+                    )
+                except Exception:
+                    continue
+        return {"ok": True, "cases": cases}
+
+    @app.get("/api/lceda/cases/{case_id}")
+    async def api_lceda_case_detail(case_id: str) -> dict[str, Any]:
+        if not _SAFE_SEGMENT_RE.match(case_id) or ".." in case_id:
+            raise HTTPException(status_code=400, detail="Invalid case id.")
+        path = LCEDA_CASES_DIR / f"{Path(case_id).stem}.json"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail=f"LCEDA case '{case_id}' not found.")
+        topo = load_lceda_file(path)
+        return {"ok": True, "id": path.stem, "topology": topo}
+
+    @app.post("/api/lceda/parse-topology")
+    async def api_lceda_parse_topology(payload: dict[str, Any]) -> dict[str, Any]:
+        topo = payload.get("topology")
+        if not isinstance(topo, dict):
+            raise HTTPException(status_code=400, detail="Missing 'topology' object.")
+        return topology_to_spice(
+            topology=topo,
+            goal=str(payload.get("goal") or ""),
+            input_net=_clean_opt(payload.get("input_node")),
+            output_net=_clean_opt(payload.get("output_node")),
+            explicit_analysis=_clean_opt(payload.get("analysis_mode")),
+        )
+
+    @app.post("/api/lceda/complete-models")
+    async def api_lceda_complete_models(payload: dict[str, Any]) -> dict[str, Any]:
+        net = str(payload.get("netlist") or "")
+        if not net.strip():
+            raise HTTPException(status_code=400, detail="Empty netlist.")
+        return resolve_and_complete_models(net)
+
+    @app.post("/api/lceda/analyze")
+    async def api_lceda_analyze(payload: dict[str, Any]) -> dict[str, Any]:
+        net = str(payload.get("netlist") or "")
+        if not net.strip():
+            raise HTTPException(status_code=400, detail="Empty netlist.")
+        out_node = _clean_opt(payload.get("output_node")) or "out"
+        in_node = _clean_opt(payload.get("input_node"))
+        spec_bounds = payload.get("spec_bounds")
+        topo_map = payload.get("topology_map")
+
+        def _run() -> dict[str, Any]:
+            # If caller omitted spec_bounds, derive a sensible ±8% band around nominal
+            bounds = spec_bounds
+            if not bounds:
+                sim0 = run_spice_simulation(
+                    net, dll_override=config.ngspice_dll_path, bin_override=config.ngspice_bin_path
+                )
+                m0 = extract_metrics(sim0, output_node=out_node, input_node=in_node).get("primary", {})
+                if m0.get("analysis") == "ac" and m0.get("f_3db_hz"):
+                    fc = float(m0["f_3db_hz"])
+                    bounds = {"f_3db_hz": {"min": round(fc * 0.92, 2), "max": round(fc * 1.08, 2)}}
+                elif m0.get("analysis") == "tran":
+                    v = float(m0.get("v_steady_mean_v") or 5.0)
+                    bounds = {
+                        "v_steady_mean_v": {"min": round(v * 0.95, 3), "max": round(v * 1.05, 3)},
+                        "ripple_mv": {"max": 30.0},
+                    }
+                else:
+                    bounds = {}
+
+            b_res = search_failure_boundaries(
+                netlist=net,
+                spec_bounds=bounds,
+                output_node=out_node,
+                input_node=in_node,
+                r_tol_pct=float(payload.get("r_tol_pct", 5.0)),
+                c_tol_pct=float(payload.get("c_tol_pct", 10.0)),
+                l_tol_pct=float(payload.get("l_tol_pct", 10.0)),
+                dll_override=config.ngspice_dll_path,
+                bin_override=config.ngspice_bin_path,
+            )
+            if not b_res.get("ok"):
+                return {"ok": False, "error": b_res.get("error", "Boundary search failed.")}
+            rca = localize_root_cause(
+                netlist=net,
+                boundary_result=b_res,
+                spec_bounds=bounds,
+                topology_map=topo_map,
+            )
+            return {"ok": True, "boundaries": b_res, "rca": rca}
+
+        return await asyncio.to_thread(_run)
+
+    @app.post("/api/lceda/export-project")
+    async def api_lceda_export_project(payload: dict[str, Any]) -> dict[str, Any]:
+        init_net = str(payload.get("initial_netlist") or "")
+        final_net = str(payload.get("final_netlist") or init_net)
+        if not init_net.strip():
+            raise HTTPException(status_code=400, detail="initial_netlist is required.")
+        root = _runs_root(config)
+        root.mkdir(parents=True, exist_ok=True)
+
+        def _exp() -> dict[str, Any]:
+            res = export_reproducible_project(
+                output_dir=root,
+                project_name=str(payload.get("project_name") or "lceda_repro"),
+                initial_netlist=init_net,
+                final_netlist=final_net,
+                goal=str(payload.get("goal") or ""),
+                output_node=_clean_opt(payload.get("output_node")) or "out",
+                input_node=_clean_opt(payload.get("input_node")),
+                topology=payload.get("topology"),
+                model_completion=payload.get("model_completion"),
+                boundary_before=payload.get("boundary_before"),
+                boundary_after=payload.get("boundary_after"),
+                rca_result=payload.get("rca_result"),
+                report_markdown=str(payload.get("report_markdown") or ""),
+                e_series=str(payload.get("e_series") or "E24"),
+                dll_override=config.ngspice_dll_path,
+                bin_override=config.ngspice_bin_path,
+            )
+            res["download_url"] = f"/api/lceda/download/{res['zip_filename']}"
+            return res
+
+        return await asyncio.to_thread(_exp)
+
+    @app.get("/api/lceda/download/{zip_filename}")
+    async def api_lceda_download(zip_filename: str) -> FileResponse:
+        if not _SAFE_SEGMENT_RE.match(zip_filename) or ".." in zip_filename or not zip_filename.endswith(".zip"):
+            raise HTTPException(status_code=400, detail="Invalid zip filename.")
+        root = _runs_root(config)
+        target = (root / zip_filename).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Reproducible package not found.")
+        return FileResponse(str(target), media_type="application/zip", filename=zip_filename)
 
     return app
 
