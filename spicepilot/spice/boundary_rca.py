@@ -1,0 +1,717 @@
+"""Extreme boundary search (temperature / load / tolerance), component+node root-cause localization, and reproducible project packaging."""
+
+from __future__ import annotations
+
+import json
+import re
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+from spicepilot.spice.analysis import _metric_passes_bounds
+from spicepilot.spice.backend import run_spice_simulation
+from spicepilot.spice.eda_bridge import generate_bom_diff
+from spicepilot.spice.metrics import extract_metrics
+from spicepilot.spice.parser import (
+    format_eng_value,
+    parse_eng_value,
+    parse_netlist,
+    update_netlist_values,
+)
+from spicepilot.spice.plotter import plot_simulation
+
+
+def inject_realistic_tempcos(
+    netlist: str,
+    r_tc1: float = 150e-6,
+    c_tc1: float = -1500e-6,
+    l_tc1: float = 300e-6,
+) -> str:
+    """Append realistic physical temperature coefficients (tc1) to top-level R/C/L components."""
+    tc_map = {"R": r_tc1, "C": c_tc1, "L": l_tc1}
+    out_lines: list[str] = []
+    in_subckt = False
+
+    for idx, line in enumerate(netlist.splitlines(), start=1):
+        s = line.strip()
+        low = s.lower()
+        if idx == 1 or not s or s.startswith("*"):
+            out_lines.append(line)
+            continue
+        if low.startswith(".subckt"):
+            in_subckt = True
+            out_lines.append(line)
+            continue
+        if low.startswith(".ends"):
+            in_subckt = False
+            out_lines.append(line)
+            continue
+        if in_subckt or low.startswith("."):
+            out_lines.append(line)
+            continue
+
+        parts = s.split()
+        if len(parts) >= 4:
+            kind = parts[0][0].upper()
+            if kind in tc_map and "tc1=" not in low and "tc=" not in low:
+                out_lines.append(f"{line} tc1={tc_map[kind]:.6g}")
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n"
+
+
+def _set_temp_directive(netlist: str, temp_c: float) -> str:
+    cleaned = "\n".join(
+        line for line in netlist.splitlines() if not line.strip().lower().startswith(".temp ")
+    )
+    injected = re.sub(r"(?im)^\s*\.end\s*$", f".temp {temp_c:.2f}\n.end", cleaned)
+    if ".temp " not in injected.lower():
+        injected = cleaned + f"\n.temp {temp_c:.2f}\n.end\n"
+    return injected
+
+
+def _spec_violation_score(
+    primary: dict[str, Any],
+    spec_bounds: dict[str, dict[str, float]],
+) -> float:
+    """Normalized non-negative distance outside spec bounds (0.0 means fully within spec)."""
+    score = 0.0
+    for key, rule in spec_bounds.items():
+        val = primary.get(key)
+        if not isinstance(val, (int, float)):
+            score += 10.0
+            continue
+        lo = rule.get("min")
+        hi = rule.get("max")
+        if lo is not None and val < lo:
+            score += (lo - val) / max(abs(lo), 1.0)
+        if hi is not None and val > hi:
+            score += (val - hi) / max(abs(hi), 1.0)
+    return float(score)
+
+
+def _primary_metric_distance(
+    base_primary: dict[str, Any],
+    cand_primary: dict[str, Any],
+    spec_bounds: dict[str, dict[str, float]],
+) -> tuple[float, str, float]:
+    """Return (max_relative_shift, most_affected_metric, signed_delta) across spec metrics."""
+    keys = list(spec_bounds.keys()) or [
+        k for k in ("f_3db_hz", "dc_gain_db", "ripple_mv", "v_steady_mean_v", "overshoot_pct")
+        if isinstance(base_primary.get(k), (int, float))
+    ]
+    best_rel = 0.0
+    best_key = keys[0] if keys else "unknown"
+    best_delta = 0.0
+    for k in keys:
+        b = base_primary.get(k)
+        c = cand_primary.get(k)
+        if isinstance(b, (int, float)) and isinstance(c, (int, float)):
+            delta = float(c - b)
+            rel = abs(delta) / max(abs(b), 1.0)
+            if rel >= best_rel:
+                best_rel = rel
+                best_key = k
+                best_delta = delta
+    return best_rel, best_key, best_delta
+
+
+def search_failure_boundaries(
+    netlist: str,
+    spec_bounds: dict[str, dict[str, float]],
+    output_node: str = "out",
+    input_node: str | None = None,
+    load_component: str | None = None,
+    r_tol_pct: float = 5.0,
+    c_tol_pct: float = 10.0,
+    l_tol_pct: float = 10.0,
+    temp_min: float = -40.0,
+    temp_max: float = 125.0,
+    max_workers: int = 4,
+    dll_override: str = "",
+    bin_override: str = "",
+) -> dict[str, Any]:
+    """Search extreme temperature, load, and component tolerance boundaries against design specs."""
+    summary = parse_netlist(netlist)
+    nom_sim = run_spice_simulation(netlist, dll_override=dll_override, bin_override=bin_override)
+    if not nom_sim.ok:
+        return {"ok": False, "error": f"Nominal simulation failed: {nom_sim.errors}"}
+    nom_m = extract_metrics(nom_sim, output_node=output_node, input_node=input_node)
+    nom_primary = nom_m.get("primary", {})
+    nom_passed, nom_failures = _metric_passes_bounds(nom_primary, spec_bounds)
+
+    # ------------------------------------------------------------------
+    # 1. Extreme Temperature Boundary Search (-40°C ~ 125°C + binary refinement)
+    # ------------------------------------------------------------------
+    tc_netlist = inject_realistic_tempcos(netlist)
+    temp_grid = [round(float(t), 1) for t in np.linspace(temp_min, temp_max, 7)]
+    if 25.0 not in temp_grid and temp_min <= 25.0 <= temp_max:
+        temp_grid.append(25.0)
+        temp_grid.sort()
+
+    def _eval_temp(t_c: float) -> dict[str, Any]:
+        sim = run_spice_simulation(
+            _set_temp_directive(tc_netlist, t_c),
+            dll_override=dll_override,
+            bin_override=bin_override,
+        )
+        m = extract_metrics(sim, output_node=output_node, input_node=input_node)
+        prim = m.get("primary", {})
+        passed, fails = _metric_passes_bounds(prim, spec_bounds) if m.get("ok") else (False, ["sim_failed"])
+        return {
+            "temp_c": round(t_c, 1),
+            "ok": bool(m.get("ok")),
+            "passed": passed,
+            "failures": fails,
+            "violation": _spec_violation_score(prim, spec_bounds),
+            "primary": prim,
+        }
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        temp_points = list(pool.map(_eval_temp, temp_grid))
+
+    # Binary search refinement on the first pass<->fail transition
+    failure_threshold_c: float | None = None
+    for idx in range(len(temp_points) - 1):
+        p0, p1 = temp_points[idx], temp_points[idx + 1]
+        if p0["passed"] != p1["passed"]:
+            lo_t, hi_t = p0["temp_c"], p1["temp_c"]
+            lo_pass = p0["passed"]
+            for _ in range(3):
+                mid_t = (lo_t + hi_t) / 2.0
+                mid_pt = _eval_temp(mid_t)
+                temp_points.append(mid_pt)
+                if mid_pt["passed"] == lo_pass:
+                    lo_t = mid_t
+                else:
+                    hi_t = mid_t
+            failure_threshold_c = round(hi_t if lo_pass else lo_t, 1)
+            break
+
+    temp_points.sort(key=lambda x: x["temp_c"])
+    passing_temps = [p["temp_c"] for p in temp_points if p["passed"]]
+    worst_temp_pt = max(temp_points, key=lambda p: p["violation"])
+    temp_result = {
+        "passed_all": all(p["passed"] for p in temp_points),
+        "safe_range_c": [min(passing_temps), max(passing_temps)] if passing_temps else None,
+        "failure_threshold_c": failure_threshold_c,
+        "worst_temp_c": worst_temp_pt["temp_c"],
+        "worst_failures": worst_temp_pt["failures"],
+        "worst_metrics": worst_temp_pt["primary"],
+        "points": temp_points,
+    }
+
+    # ------------------------------------------------------------------
+    # 2. Extreme Load Boundary Search (Rload / RL / Iload)
+    # ------------------------------------------------------------------
+    detected_load = load_component
+    if not detected_load:
+        for comp in summary.components:
+            if comp.name.upper() in ("RLOAD", "RL", "R_LOAD", "ILOAD"):
+                detected_load = comp.name
+                break
+
+    load_result: dict[str, Any] = {"found": False, "component": None, "points": []}
+    if detected_load:
+        load_comp = next((c for c in summary.components if c.name.upper() == detected_load.upper()), None)
+        if load_comp and load_comp.kind == "R":
+            try:
+                nom_load_val = parse_eng_value(load_comp.value.split()[0])
+                multipliers = [0.2, 0.35, 0.5, 0.75, 1.0, 1.5, 2.5, 5.0]
+
+                def _eval_load(mult: float) -> dict[str, Any]:
+                    val_num = nom_load_val * mult
+                    val_str = format_eng_value(val_num, sig_figs=3)
+                    cand_net, _ = update_netlist_values(netlist, {load_comp.name: val_str})
+                    sim = run_spice_simulation(cand_net, dll_override=dll_override, bin_override=bin_override)
+                    m = extract_metrics(sim, output_node=output_node, input_node=input_node)
+                    prim = m.get("primary", {})
+                    passed, fails = _metric_passes_bounds(prim, spec_bounds) if m.get("ok") else (False, ["sim_failed"])
+                    return {
+                        "multiplier": mult,
+                        "value_str": val_str,
+                        "value_num": val_num,
+                        "ok": bool(m.get("ok")),
+                        "passed": passed,
+                        "failures": fails,
+                        "violation": _spec_violation_score(prim, spec_bounds),
+                        "primary": prim,
+                    }
+
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    load_pts = list(pool.map(_eval_load, multipliers))
+
+                fail_load_thresh: str | None = None
+                for idx in range(len(load_pts) - 1):
+                    p0, p1 = load_pts[idx], load_pts[idx + 1]
+                    if p0["passed"] != p1["passed"]:
+                        lo_m, hi_m = p0["multiplier"], p1["multiplier"]
+                        lo_pass = p0["passed"]
+                        for _ in range(3):
+                            mid_m = (lo_m + hi_m) / 2.0
+                            mid_pt = _eval_load(mid_m)
+                            load_pts.append(mid_pt)
+                            if mid_pt["passed"] == lo_pass:
+                                lo_m = mid_m
+                            else:
+                                hi_m = mid_m
+                        thresh_m = hi_m if lo_pass else lo_m
+                        fail_load_thresh = format_eng_value(nom_load_val * thresh_m, sig_figs=3)
+                        break
+
+                load_pts.sort(key=lambda x: x["value_num"])
+                safe_loads = [p["value_str"] for p in load_pts if p["passed"]]
+                worst_load = max(load_pts, key=lambda p: p["violation"])
+                load_result = {
+                    "found": True,
+                    "component": load_comp.name,
+                    "nominal_value": load_comp.value.split()[0],
+                    "passed_all": all(p["passed"] for p in load_pts),
+                    "safe_range": [safe_loads[0], safe_loads[-1]] if safe_loads else None,
+                    "failure_threshold_value": fail_load_thresh,
+                    "worst_point": worst_load,
+                    "points": load_pts,
+                }
+            except ValueError:
+                pass
+
+    # ------------------------------------------------------------------
+    # 3. OAT Sensitivity & Worst-Case Tolerance Corner Boundary Search
+    # ------------------------------------------------------------------
+    tol_map = {"R": r_tol_pct / 100.0, "C": c_tol_pct / 100.0, "L": l_tol_pct / 100.0}
+    passives: list[tuple[str, str, float, float, list[str]]] = []
+    for comp in summary.components:
+        if comp.kind in tol_map and tol_map[comp.kind] > 0:
+            try:
+                nom_v = parse_eng_value(comp.value.split()[0])
+                if nom_v > 0:
+                    passives.append((comp.name, comp.kind, nom_v, tol_map[comp.kind], comp.nodes))
+            except ValueError:
+                continue
+
+    def _eval_oat(item: tuple[str, str, float, float, list[str]]) -> dict[str, Any]:
+        name, kind, nom_v, tol, nodes = item
+        plus_str = format_eng_value(nom_v * (1.0 + tol), sig_figs=4)
+        minus_str = format_eng_value(nom_v * (1.0 - tol), sig_figs=4)
+
+        net_p, _ = update_netlist_values(netlist, {name: plus_str})
+        net_m, _ = update_netlist_values(netlist, {name: minus_str})
+        sim_p = run_spice_simulation(net_p, dll_override=dll_override, bin_override=bin_override)
+        sim_m = run_spice_simulation(net_m, dll_override=dll_override, bin_override=bin_override)
+        mp = extract_metrics(sim_p, output_node=output_node, input_node=input_node).get("primary", {}) if sim_p.ok else {}
+        mm = extract_metrics(sim_m, output_node=output_node, input_node=input_node).get("primary", {}) if sim_m.ok else {}
+
+        rel_p, key_p, delta_p = _primary_metric_distance(nom_primary, mp, spec_bounds)
+        rel_m, key_m, delta_m = _primary_metric_distance(nom_primary, mm, spec_bounds)
+        viol_p = _spec_violation_score(mp, spec_bounds)
+        viol_m = _spec_violation_score(mm, spec_bounds)
+
+        worst_dir = "+" if (viol_p, rel_p) >= (viol_m, rel_m) else "-"
+        worst_rel = max(rel_p, rel_m)
+        worst_key = key_p if worst_dir == "+" else key_m
+        worst_delta = delta_p if worst_dir == "+" else delta_m
+
+        return {
+            "designator": name,
+            "kind": kind,
+            "nominal_value": format_eng_value(nom_v, sig_figs=3),
+            "tol_pct": round(tol * 100.0, 2),
+            "nodes": nodes,
+            "worst_direction": worst_dir,
+            "worst_value": plus_str if worst_dir == "+" else minus_str,
+            "max_rel_impact": round(worst_rel, 5),
+            "most_affected_metric": worst_key,
+            "metric_delta": round(worst_delta, 4),
+            "plus_violation": round(viol_p, 5),
+            "minus_violation": round(viol_m, 5),
+            "sensitivity": round((rel_p + rel_m) / (2.0 * max(tol, 1e-6)), 3),
+        }
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        oat_results = list(pool.map(_eval_oat, passives))
+
+    # Construct Worst-Case Extreme Corner across tolerance scales [0.5x, 1.0x, 1.5x, 2.0x]
+    tol_scales = [0.5, 1.0, 1.5, 2.0]
+    corner_points: list[dict[str, Any]] = []
+    wc_1x_updates: dict[str, str] = {}
+    wc_1x_metrics: dict[str, Any] = {}
+    wc_1x_failures: list[str] = []
+    passed_wc_1x = True
+
+    for scale in tol_scales:
+        updates: dict[str, str] = {}
+        for item, oat in zip(passives, oat_results):
+            name, _k, nom_v, tol, _nodes = item
+            sign = 1.0 if oat["worst_direction"] == "+" else -1.0
+            factor = max(0.1, 1.0 + sign * tol * scale)
+            updates[name] = format_eng_value(nom_v * factor, sig_figs=4)
+        cand_net, _ = update_netlist_values(netlist, updates)
+        sim = run_spice_simulation(cand_net, dll_override=dll_override, bin_override=bin_override)
+        m = extract_metrics(sim, output_node=output_node, input_node=input_node)
+        prim = m.get("primary", {})
+        passed, fails = _metric_passes_bounds(prim, spec_bounds) if m.get("ok") else (False, ["sim_failed"])
+        pt = {
+            "tol_scale": scale,
+            "passed": passed,
+            "failures": fails,
+            "updates": updates,
+            "primary": prim,
+        }
+        corner_points.append(pt)
+        if abs(scale - 1.0) < 1e-6:
+            wc_1x_updates = updates
+            wc_1x_metrics = prim
+            wc_1x_failures = fails
+            passed_wc_1x = passed
+
+    safe_scales = [p["tol_scale"] for p in corner_points if p["passed"]]
+    tol_result = {
+        "tolerances": {"R_pct": r_tol_pct, "C_pct": c_tol_pct, "L_pct": l_tol_pct},
+        "passed_worst_case": passed_wc_1x,
+        "max_safe_tol_scale": max(safe_scales) if safe_scales else 0.0,
+        "worst_case_updates": wc_1x_updates,
+        "worst_case_metrics": wc_1x_metrics,
+        "worst_case_failures": wc_1x_failures,
+        "corner_points": corner_points,
+        "oat_results": oat_results,
+    }
+
+    return {
+        "ok": True,
+        "output_node": output_node,
+        "spec_bounds": spec_bounds,
+        "nominal": {
+            "passed": nom_passed,
+            "failures": nom_failures,
+            "primary": nom_primary,
+        },
+        "temperature": temp_result,
+        "load": load_result,
+        "tolerance": tol_result,
+    }
+
+
+def localize_root_cause(
+    netlist: str,
+    boundary_result: dict[str, Any],
+    spec_bounds: dict[str, dict[str, float]],
+    topology_map: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pinpoint exact root-cause components (with LCEDA primitiveId) and critical network nodes."""
+    summary = parse_netlist(netlist)
+    comp_meta = (topology_map or {}).get("component_map", topology_map or {})
+    oat_list = boundary_result.get("tolerance", {}).get("oat_results", [])
+
+    total_impact = sum(max(float(o.get("max_rel_impact", 0.0)), 0.0) for o in oat_list)
+    ranked_oat = sorted(oat_list, key=lambda o: float(o.get("max_rel_impact", 0.0)), reverse=True)
+
+    root_components: list[dict[str, Any]] = []
+    node_scores: dict[str, dict[str, Any]] = {}
+
+    for rank, o in enumerate(ranked_oat, start=1):
+        des = o["designator"]
+        impact = float(o.get("max_rel_impact", 0.0))
+        contrib_pct = round((impact / total_impact) * 100.0, 1) if total_impact > 1e-9 else 0.0
+        meta = comp_meta.get(des) or comp_meta.get(des.upper()) or {}
+        prim_id = meta.get("primitiveId") or f"sim_{des}"
+        nets = [n for n in (meta.get("nets") or o.get("nodes") or []) if str(n) != "0"]
+        metric_k = o.get("most_affected_metric", "metric")
+        delta_v = o.get("metric_delta", 0.0)
+        tol_pct = o.get("tol_pct", 5.0)
+        wdir = o.get("worst_direction", "+")
+
+        if o["kind"] == "C":
+            fix_hint = f"建议改用更低温漂/高精度电容（如 C0G/NP0 ±1%~±5%）或通过闭环重新匹配 {des} 标称值"
+        elif o["kind"] == "R":
+            fix_hint = f"建议升级为 ±1% (E96) 低温漂贴片电阻（≤50ppm/°C）并微调 {des} 阻值留出裕量"
+        else:
+            fix_hint = f"建议增大电感 {des} 感值或选用更低 DCR 功率电感以抑制纹波/压降"
+
+        diag = (
+            f"器件 {des}（当前 {o['nominal_value']}，±{tol_pct}% 容差）沿 `{wdir}` 方向偏移时，"
+            f"对 `{metric_k}` 造成 {delta_v:+.4g} 变化，灵敏度={o.get('sensitivity', 0)}，偏差贡献占比 {contrib_pct}%。"
+        )
+        root_components.append(
+            {
+                "rank": rank,
+                "designator": des,
+                "primitive_id": prim_id,
+                "kind": o["kind"],
+                "value": o["nominal_value"],
+                "contribution_pct": contrib_pct,
+                "sensitivity": o.get("sensitivity", 0.0),
+                "worst_metric": metric_k,
+                "delta_value": delta_v,
+                "worst_direction": wdir,
+                "connected_nets": nets,
+                "diagnosis_zh": diag,
+                "suggested_fix_zh": fix_hint,
+            }
+        )
+
+        for net in nets:
+            rec = node_scores.setdefault(
+                net,
+                {"net": net, "score": 0.0, "connected_components": []},
+            )
+            rec["score"] += contrib_pct
+            if des not in rec["connected_components"]:
+                rec["connected_components"].append(des)
+
+    # Also ensure output_node appears in critical_nodes
+    out_node = boundary_result.get("output_node", "out")
+    if out_node and out_node != "0" and out_node not in node_scores:
+        connected = [c.name for c in summary.components if out_node.lower() in [n.lower() for n in c.nodes]]
+        node_scores[out_node] = {"net": out_node, "score": 50.0, "connected_components": connected}
+
+    critical_nodes: list[dict[str, Any]] = []
+    for rec in sorted(node_scores.values(), key=lambda x: x["score"], reverse=True):
+        net = rec["net"]
+        score = round(min(100.0, rec["score"]), 1)
+        is_out = net.lower() == str(out_node).lower()
+        is_fb = "fb" in net.lower()
+        role = "输出观测节点" if is_out else ("反馈敏感节点" if is_fb else "关键支路节点")
+        risk = "high" if (score >= 45.0 or is_out or is_fb) else ("medium" if score >= 20.0 else "low")
+        critical_nodes.append(
+            {
+                "net": net,
+                "role": role,
+                "risk_level": risk,
+                "impact_score": score,
+                "connected_components": rec["connected_components"],
+                "diagnosis_zh": f"网络节点 `{net}`（{role}）连接 {', '.join(rec['connected_components'])}，直接承载关键指标偏移。",
+            }
+        )
+
+    top_comps = [c for c in root_components[:2] if c["contribution_pct"] >= 10.0] or root_components[:1]
+    highlight_targets = {
+        "primitive_ids": [c["primitive_id"] for c in top_comps],
+        "designators": [c["designator"] for c in top_comps],
+        "nets": [n["net"] for n in critical_nodes[:2]],
+    }
+
+    # Build concise engineering root-cause conclusion
+    parts: list[str] = []
+    if top_comps:
+        names = "、".join(f"{c['designator']} ({c['contribution_pct']}%)" for c in top_comps)
+        parts.append(f"主要根因器件：{names}")
+    if critical_nodes:
+        parts.append(f"敏感网络节点：`{critical_nodes[0]['net']}`")
+    temp_info = boundary_result.get("temperature", {})
+    if temp_info.get("failure_threshold_c") is not None:
+        parts.append(f"温度越界阈值约 {temp_info['failure_threshold_c']}°C")
+    elif not temp_info.get("passed_all", True):
+        parts.append(f"全温区(-40~125°C)均未满足指标（最差温度 {temp_info.get('worst_temp_c')}°C）")
+    load_info = boundary_result.get("load", {})
+    if load_info.get("found") and load_info.get("failure_threshold_value"):
+        parts.append(f"负载越界阈值 {load_info['component']} ≈ {load_info['failure_threshold_value']}")
+
+    return {
+        "ok": True,
+        "root_cause_components": root_components,
+        "critical_nodes": critical_nodes,
+        "highlight_targets": highlight_targets,
+        "summary_zh": "；".join(parts) if parts else "当前电路在扫描边界内无显著越界根因。",
+    }
+
+
+def _plot_boundary_rca_chart(
+    save_path: Path,
+    boundary_result: dict[str, Any] | None,
+    rca_result: dict[str, Any] | None,
+) -> Path | None:
+    if not boundary_result and not rca_result:
+        return None
+    plt.style.use("dark_background")
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.4), dpi=140)
+    fig.patch.set_facecolor("#0f172a")
+    for ax in (ax1, ax2):
+        ax.set_facecolor("#1e293b")
+        ax.grid(True, alpha=0.25, linestyle="--")
+
+    # Left panel: Temperature boundary sweep
+    temp_pts = (boundary_result or {}).get("temperature", {}).get("points", [])
+    spec_bounds = (boundary_result or {}).get("spec_bounds", {})
+    spec_key = next(iter(spec_bounds.keys()), None)
+    if temp_pts and spec_key:
+        xs = [p["temp_c"] for p in temp_pts if isinstance(p["primary"].get(spec_key), (int, float))]
+        ys = [p["primary"][spec_key] for p in temp_pts if isinstance(p["primary"].get(spec_key), (int, float))]
+        if xs:
+            ax1.plot(xs, ys, marker="o", color="#38bdf8", linewidth=2.0, label=spec_key)
+            rule = spec_bounds[spec_key]
+            if rule.get("min") is not None:
+                ax1.axhline(rule["min"], color="#ef4444", linestyle="--", linewidth=1.2, label="Spec Min")
+            if rule.get("max") is not None:
+                ax1.axhline(rule["max"], color="#f59e0b", linestyle="--", linewidth=1.2, label="Spec Max")
+            ax1.set_xlabel("Temperature (°C)", color="#e2e8f0")
+            ax1.set_ylabel(spec_key, color="#e2e8f0")
+            ax1.set_title("Temperature Boundary Sweep", color="#f8fafc", fontsize=11)
+            ax1.legend(loc="best", facecolor="#0f172a", edgecolor="#334155")
+    else:
+        ax1.text(0.5, 0.5, "No Temperature Sweep Data", ha="center", va="center", color="#94a3b8")
+
+    # Right panel: Root-Cause Component Contribution %
+    rc_comps = (rca_result or {}).get("root_cause_components", [])[:6]
+    if rc_comps:
+        labels = [f"{c['designator']} ({c['value']})" for c in rc_comps][::-1]
+        vals = [c["contribution_pct"] for c in rc_comps][::-1]
+        colors = ["#38bdf8" if v < 40 else "#f59e0b" if v < 65 else "#ef4444" for v in vals]
+        ax2.barh(labels, vals, color=colors)
+        ax2.set_xlabel("Deviation Contribution (%)", color="#e2e8f0")
+        ax2.set_title("Root-Cause Component Ranking", color="#f8fafc", fontsize=11)
+        ax2.set_xlim(0, max(100.0, max(vals) * 1.15))
+    else:
+        ax2.text(0.5, 0.5, "No RCA Ranking Data", ha="center", va="center", color="#94a3b8")
+
+    fig.tight_layout()
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(save_path, dpi=140, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return save_path
+
+
+def export_reproducible_project(
+    output_dir: str | Path,
+    project_name: str,
+    initial_netlist: str,
+    final_netlist: str,
+    goal: str,
+    output_node: str = "out",
+    input_node: str | None = None,
+    topology: dict[str, Any] | None = None,
+    model_completion: dict[str, Any] | None = None,
+    boundary_before: dict[str, Any] | None = None,
+    boundary_after: dict[str, Any] | None = None,
+    rca_result: dict[str, Any] | None = None,
+    report_markdown: str = "",
+    e_series: str = "E24",
+    dll_override: str = "",
+    bin_override: str = "",
+) -> dict[str, Any]:
+    """Export a self-contained, reproducible simulation engineering package (folder + .zip)."""
+    safe_name = re.sub(r"[^A-Za-z0-9_\-]", "_", project_name).strip("_") or "spicepilot_project"
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    folder_name = f"{safe_name}_{ts}"
+    proj_dir = Path(output_dir) / folder_name
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    created_files: list[str] = []
+
+    def _write(rel: str, content: str) -> None:
+        p = proj_dir / rel
+        p.write_text(content, encoding="utf-8")
+        created_files.append(rel)
+
+    _write("initial.cir", initial_netlist)
+    _write("final.cir", final_netlist)
+
+    if topology:
+        _write("topology.json", json.dumps(topology, ensure_ascii=False, indent=2))
+    if model_completion and model_completion.get("model_lib_text"):
+        _write("models.lib", model_completion["model_lib_text"])
+
+    bom = generate_bom_diff(initial_netlist, final_netlist, series=e_series)
+    _write("bom_eco.csv", bom["csv"])
+    _write("bom_eco.md", bom["markdown"])
+
+    # Real Baseline vs Final Waveform comparison PNG
+    sim_init = run_spice_simulation(initial_netlist, dll_override=dll_override, bin_override=bin_override)
+    sim_final = run_spice_simulation(final_netlist, dll_override=dll_override, bin_override=bin_override)
+    if sim_final.ok:
+        wf_path = plot_simulation(
+            sim_final,
+            save_path=proj_dir / "waveform_comparison.png",
+            output_node=output_node,
+            input_node=input_node,
+            title=f"SpicePilot Reproducible Waveform: {safe_name}",
+            baseline_sim=sim_init if sim_init.ok else None,
+        )
+        if wf_path:
+            created_files.append("waveform_comparison.png")
+
+    rca_chart = _plot_boundary_rca_chart(
+        proj_dir / "boundary_rca_chart.png",
+        boundary_result=boundary_after or boundary_before,
+        rca_result=rca_result,
+    )
+    if rca_chart:
+        created_files.append("boundary_rca_chart.png")
+
+    # Standalone reproduction script
+    repro_script = f'''"""Standalone reproducible verification script generated by SpicePilot."""
+from pathlib import Path
+from spicepilot.spice import run_spice_simulation, extract_metrics
+
+HERE = Path(__file__).resolve().parent
+for label, fname in [("Baseline (initial.cir)", "initial.cir"), ("Optimized (final.cir)", "final.cir")]:
+    net = (HERE / fname).read_text(encoding="utf-8")
+    sim = run_spice_simulation(net)
+    metrics = extract_metrics(sim, output_node={output_node!r}, input_node={input_node!r})
+    print(f"=== {{label}} ===")
+    print("OK:", metrics.get("ok"), "Backend:", metrics.get("backend"))
+    print("Primary Metrics:", metrics.get("primary"))
+'''
+    _write("reproduce.py", repro_script)
+
+    # Full Markdown Engineering Report
+    md_parts = [
+        f"# SpicePilot 可复现仿真工程报告 · `{folder_name}`",
+        "",
+        f"- **验证目标**: {goal}",
+        f"- **观测输出节点**: `{output_node}`" + (f" | **输入节点**: `{input_node}`" if input_node else ""),
+        f"- **标准器件系列**: `{e_series}`",
+        "",
+    ]
+    if model_completion and model_completion.get("models_injected"):
+        md_parts.append("## 1. SPICE 器件模型自动补全与校验")
+        for item in model_completion["models_injected"]:
+            md_parts.append(
+                f"- `{item['designator']}`: `{item['raw_model']}` → **`{item['resolved_model']}`** ({item['description']})"
+            )
+        md_parts.append("")
+    if rca_result:
+        md_parts.append("## 2. 极限边界与根因定位（器件 + 网络节点）")
+        md_parts.append(f"**诊断结论**：{rca_result.get('summary_zh', '')}")
+        md_parts.append("")
+        md_parts.append("| 排名 | 位号 | 嘉立创图元 ID | 贡献占比 | 关联网络 | 诊断建议 |")
+        md_parts.append("|------|------|---------------|----------|----------|----------|")
+        for c in rca_result.get("root_cause_components", [])[:6]:
+            md_parts.append(
+                f"| #{c['rank']} | `{c['designator']}` | `{c['primitive_id']}` | **{c['contribution_pct']}%** | "
+                f"`{', '.join(c['connected_nets'])}` | {c['suggested_fix_zh']} |"
+            )
+        md_parts.append("")
+    if report_markdown:
+        md_parts.append("## 3. AI 闭环分析总结")
+        md_parts.append(report_markdown)
+        md_parts.append("")
+    md_parts.append(bom["markdown"])
+    md_parts.append("## 复现命令")
+    md_parts.append("```bash")
+    md_parts.append("python reproduce.py")
+    md_parts.append("```")
+    _write("report.md", "\n".join(md_parts) + "\n")
+
+    # Pack into reproducible ZIP
+    zip_path = Path(output_dir) / f"{folder_name}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel in created_files:
+            zf.write(proj_dir / rel, arcname=f"{folder_name}/{rel}")
+
+    return {
+        "ok": True,
+        "folder_name": folder_name,
+        "project_dir": str(proj_dir),
+        "zip_path": str(zip_path),
+        "zip_filename": zip_path.name,
+        "files": created_files,
+        "bom": bom,
+    }
