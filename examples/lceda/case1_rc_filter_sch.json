@@ -1,0 +1,61 @@
+{
+  "source": "lceda_pro_extension",
+  "document_name": "Case1_RC_LowPass_Filter.esch",
+  "title": "嘉立创原理图案例 1：一阶 RC 低通滤波器（频率调优与温度/容差边界定位）",
+  "default_goal": "将一阶 RC 低通滤波器的 -3dB 截止频率调至 1 kHz（允许范围 920Hz~1080Hz），搜索极限温度(-40°C~125°C)、负载与容差边界，定位根因器件并输出可复现工程。",
+  "output_node": "vout",
+  "input_node": "vin",
+  "analysis_mode": "ac",
+  "analysis_directive": ".ac dec 50 1 1meg",
+  "spec_bounds": {
+    "f_3db_hz": { "min": 920.0, "max": 1080.0 }
+  },
+  "tunable_params": [
+    { "name": "R1", "min": "500", "max": "50k" },
+    { "name": "C1", "min": "1n", "max": "470n" }
+  ],
+  "objectives": {
+    "f_3db_hz": { "target": 1000.0, "weight": 2.0 }
+  },
+  "components": [
+    {
+      "primitiveId": "e_rc_r1",
+      "designator": "R1",
+      "name": "10k",
+      "value": "10k",
+      "manufacturerPart": "0603WAF1002T5E",
+      "lcscPart": "C25804",
+      "deviceType": "R",
+      "pins": [
+        { "pinNumber": "1", "pinName": "1", "net": "VIN" },
+        { "pinNumber": "2", "pinName": "2", "net": "VOUT" }
+      ]
+    },
+    {
+      "primitiveId": "e_rc_c1",
+      "designator": "C1",
+      "name": "100nF",
+      "value": "100n",
+      "manufacturerPart": "CL10B104KB8NNNC",
+      "lcscPart": "C1591",
+      "deviceType": "C",
+      "pins": [
+        { "pinNumber": "1", "pinName": "1", "net": "VOUT" },
+        { "pinNumber": "2", "pinName": "2", "net": "GND" }
+      ]
+    },
+    {
+      "primitiveId": "e_rc_rload",
+      "designator": "Rload",
+      "name": "100k",
+      "value": "100k",
+      "manufacturerPart": "0603WAF1003T5E",
+      "lcscPart": "C25803",
+      "deviceType": "R",
+      "pins": [
+        { "pinNumber": "1", "pinName": "1", "net": "VOUT" },
+        { "pinNumber": "2", "pinName": "2", "net": "GND" }
+      ]
+    }
+  ]
+}

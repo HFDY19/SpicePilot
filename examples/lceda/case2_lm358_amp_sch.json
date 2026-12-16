@@ -1,0 +1,78 @@
+{
+  "source": "lceda_pro_extension",
+  "document_name": "Case2_LM358_NonInv_Amp.esch",
+  "title": "嘉立创原理图案例 2：LM358DR 同相运放（缺失 SPICE 模型自动补全 + 20dB 增益闭环）",
+  "default_goal": "自动解析 LM358DR 原理图并补全缺失的 SPICE 模型，将直流增益调至 20 dB（19.4~20.6 dB），校验带宽与极限温度/容差边界并定位根因器件与反馈节点。",
+  "output_node": "vout",
+  "input_node": "vin",
+  "analysis_mode": "ac",
+  "analysis_directive": ".ac dec 50 10 5meg",
+  "spec_bounds": {
+    "dc_gain_db": { "min": 19.4, "max": 20.6 },
+    "f_3db_hz": { "min": 60000.0 }
+  },
+  "tunable_params": [
+    { "name": "Rf", "min": "10k", "max": "200k" },
+    { "name": "Rg", "min": "1k", "max": "50k" }
+  ],
+  "objectives": {
+    "dc_gain_db": { "target": 20.0, "weight": 3.0 }
+  },
+  "components": [
+    {
+      "primitiveId": "e_amp_u1",
+      "designator": "U1",
+      "name": "LM358DR",
+      "value": "LM358DR",
+      "manufacturerPart": "LM358DR",
+      "lcscPart": "C7950",
+      "deviceType": "U",
+      "pins": [
+        { "pinNumber": "3", "pinName": "IN+", "net": "VIN" },
+        { "pinNumber": "2", "pinName": "IN-", "net": "FB" },
+        { "pinNumber": "1", "pinName": "OUT", "net": "VOUT" },
+        { "pinNumber": "8", "pinName": "VCC", "net": "+5V" },
+        { "pinNumber": "4", "pinName": "GND", "net": "GND" }
+      ]
+    },
+    {
+      "primitiveId": "e_amp_rf",
+      "designator": "Rf",
+      "name": "10k",
+      "value": "10k",
+      "manufacturerPart": "0603WAF1002T5E",
+      "lcscPart": "C25804",
+      "deviceType": "R",
+      "pins": [
+        { "pinNumber": "1", "pinName": "1", "net": "VOUT" },
+        { "pinNumber": "2", "pinName": "2", "net": "FB" }
+      ]
+    },
+    {
+      "primitiveId": "e_amp_rg",
+      "designator": "Rg",
+      "name": "10k",
+      "value": "10k",
+      "manufacturerPart": "0603WAF1002T5E",
+      "lcscPart": "C25804",
+      "deviceType": "R",
+      "pins": [
+        { "pinNumber": "1", "pinName": "1", "net": "FB" },
+        { "pinNumber": "2", "pinName": "2", "net": "GND" }
+      ]
+    },
+    {
+      "primitiveId": "e_amp_rload",
+      "designator": "Rload",
+      "name": "10k",
+      "value": "10k",
+      "manufacturerPart": "0603WAF1002T5E",
+      "lcscPart": "C25804",
+      "deviceType": "R",
+      "pins": [
+        { "pinNumber": "1", "pinName": "1", "net": "VOUT" },
+        { "pinNumber": "2", "pinName": "2", "net": "GND" }
+      ]
+    }
+  ]
+}
