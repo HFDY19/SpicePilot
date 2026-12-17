@@ -299,8 +299,16 @@ def _run_via_cli(
     with tempfile.TemporaryDirectory(prefix="spicepilot_cli_") as tmpdir:
         cir_path = Path(tmpdir) / "circuit.cir"
         raw_path = Path(tmpdir) / "out.raw"
-        # Inject ascii rawfile option so parsing is portable
-        injected = netlist_text.replace(".end", ".options filetype=ascii\n.end")
+        # Inject ascii rawfile option strictly before the final .end directive (never matching .ends)
+        if re.search(r"(?im)^\s*\.end\s*$", netlist_text):
+            injected = re.sub(
+                r"(?im)^\s*\.end\s*$",
+                ".options filetype=ascii\n.end",
+                netlist_text,
+                count=1,
+            )
+        else:
+            injected = netlist_text.rstrip() + "\n.options filetype=ascii\n.end\n"
         cir_path.write_text(injected, encoding="utf-8")
 
         try:

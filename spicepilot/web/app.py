@@ -36,7 +36,7 @@ from spicepilot.spice.boundary_rca import (
     search_failure_boundaries,
 )
 from spicepilot.spice.eda_bridge import generate_bom_diff, sanitize_eda_netlist
-from spicepilot.spice.lceda_topology import load_lceda_file, topology_to_spice
+from spicepilot.spice.lceda_topology import infer_goal_plan, load_lceda_file, topology_to_spice
 from spicepilot.spice.metrics import extract_metrics
 from spicepilot.spice.model_library import resolve_and_complete_models
 from spicepilot.spice.parser import validate_netlist
@@ -200,8 +200,9 @@ class SweepRequest(BaseModel):
 
 class OptimizeRequest(BaseModel):
     netlist: str
-    tunable_params: list[dict[str, Any]]
-    objectives: dict[str, dict[str, float]]
+    tunable_params: list[dict[str, Any]] | None = None
+    objectives: dict[str, dict[str, float]] | None = None
+    goal: str = ""
     output_node: str = "out"
     input_node: str | None = None
     snap_e_series: str = "E24"
@@ -554,15 +555,28 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
     async def api_optimize(req: OptimizeRequest) -> dict[str, Any]:
         if not req.netlist or not req.netlist.strip():
             raise HTTPException(status_code=400, detail="SPICE netlist cannot be empty.")
-        if not req.tunable_params or not req.objectives:
-            raise HTTPException(status_code=400, detail="Both tunable_params and objectives are required.")
+
+        tunable = req.tunable_params
+        objectives = req.objectives
+        inferred = None
+        if not tunable or not objectives:
+            inferred = infer_goal_plan(
+                netlist=req.netlist,
+                goal=req.goal,
+                output_node=_clean_opt(req.output_node) or "out",
+                input_node=_clean_opt(req.input_node),
+            )
+            tunable = tunable or inferred["tunable_params"]
+            objectives = objectives or inferred["objectives"]
+        if not tunable or not objectives:
+            raise HTTPException(status_code=400, detail="No tunable passive components or optimization objectives found.")
 
         def _run_opt() -> dict[str, Any]:
             try:
-                return optimize_circuit_parameters(
+                res = optimize_circuit_parameters(
                     netlist=req.netlist,
-                    tunable_params=req.tunable_params,
-                    objectives=req.objectives,
+                    tunable_params=tunable,
+                    objectives=objectives,
                     output_node=_clean_opt(req.output_node) or "out",
                     input_node=_clean_opt(req.input_node),
                     snap_e_series=req.snap_e_series,
@@ -570,6 +584,9 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
                     dll_override=config.ngspice_dll_path,
                     bin_override=config.ngspice_bin_path,
                 )
+                if inferred:
+                    res["inferred_plan"] = inferred
+                return res
             except ValueError as exc:
                 return {"ok": False, "error": str(exc)}
 
@@ -856,14 +873,35 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
             input_net=_clean_opt(payload.get("input_node")),
             output_net=_clean_opt(payload.get("output_node")),
             explicit_analysis=_clean_opt(payload.get("analysis_mode")),
+            allow_generic_fallback=bool(payload.get("allow_generic_fallback", False)),
+            custom_lib_text=str(payload.get("custom_lib_text") or ""),
+            ignored_designators=payload.get("ignored_designators"),
         )
+
+    @app.post("/api/lceda/infer-goal")
+    async def api_lceda_infer_goal(payload: dict[str, Any]) -> dict[str, Any]:
+        net = str(payload.get("netlist") or "")
+        if not net.strip():
+            raise HTTPException(status_code=400, detail="Empty netlist.")
+        plan = infer_goal_plan(
+            netlist=net,
+            goal=str(payload.get("goal") or ""),
+            output_node=_clean_opt(payload.get("output_node")) or "out",
+            input_node=_clean_opt(payload.get("input_node")),
+        )
+        return {"ok": True, **plan}
 
     @app.post("/api/lceda/complete-models")
     async def api_lceda_complete_models(payload: dict[str, Any]) -> dict[str, Any]:
         net = str(payload.get("netlist") or "")
         if not net.strip():
             raise HTTPException(status_code=400, detail="Empty netlist.")
-        return resolve_and_complete_models(net)
+        return resolve_and_complete_models(
+            net,
+            allow_generic_fallback=bool(payload.get("allow_generic_fallback", False)),
+            custom_lib_text=str(payload.get("custom_lib_text") or ""),
+            ignored_designators=payload.get("ignored_designators"),
+        )
 
     @app.post("/api/lceda/analyze")
     async def api_lceda_analyze(payload: dict[str, Any]) -> dict[str, Any]:

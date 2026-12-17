@@ -1,34 +1,59 @@
 {
   "source": "lceda_pro_extension",
-  "document_name": "Case3_Buck_12V_to_5V_Filter.esch",
-  "title": "嘉立创原理图案例 3：12V→5V Buck 电源输出级（SS34 模型补全 + 纹波/极限负载边界定位）",
-  "default_goal": "自动补全 SS34 肖特基二极管模型，将 12V 转 5V Buck 输出级稳态纹波降至 30 mV 以下且稳态电压保持在 4.75V~5.15V，搜索极限负载与容差边界并将根因定位到具体器件与节点。",
+  "document_name": "Case3_Buck_12V_to_5V_Async.esch",
+  "title": "嘉立创原理图案例 3：12V→5V 异步 Buck 开关电源（Vin + 高侧开关 + SS34 续流导通 + 纹波/负载边界）",
+  "default_goal": "自动补全高侧开关与 SS34 续流肖特基二极管模型，在 12V 输入转 5V 输出工况下将稳态纹波降至 30 mV 以下且稳态电压保持在 4.75V~5.25V，搜索极限负载与容差边界并定位根因器件与节点。",
   "output_node": "vout",
   "input_node": "sw",
   "analysis_mode": "tran",
   "analysis_directive": ".tran 0.25u 3m uic",
   "spec_bounds": {
-    "v_steady_mean_v": { "min": 4.75, "max": 5.15 },
+    "v_steady_mean_v": { "min": 4.75, "max": 5.25 },
     "ripple_mv": { "max": 30.0 }
   },
   "tunable_params": [
-    { "name": "L1", "min": "10u", "max": "220u" },
+    { "name": "L1", "min": "15u", "max": "220u" },
     { "name": "C1", "min": "22u", "max": "470u" }
   ],
   "objectives": {
     "ripple_mv": { "max": 22.0, "weight": 3.0 },
-    "v_steady_mean_v": { "target": 4.95, "weight": 1.0 }
+    "v_steady_mean_v": { "target": 5.0, "weight": 1.2 }
   },
   "components": [
     {
-      "primitiveId": "e_buck_vsw",
-      "designator": "Vsw",
-      "name": "PWM_100kHz",
-      "value": "PULSE(0 12 0 20n 20n 4.167u 10u)",
+      "primitiveId": "e_buck_vin",
+      "designator": "Vin",
+      "name": "12V_DC",
+      "value": "DC 12",
       "deviceType": "V",
       "pins": [
-        { "pinNumber": "1", "pinName": "+", "net": "SW" },
+        { "pinNumber": "1", "pinName": "+", "net": "+12V" },
         { "pinNumber": "2", "pinName": "-", "net": "GND" }
+      ]
+    },
+    {
+      "primitiveId": "e_buck_vctrl",
+      "designator": "Vctrl",
+      "name": "PWM_100kHz_D45",
+      "value": "PULSE(0 5 0 20n 20n 4.45u 10u)",
+      "deviceType": "V",
+      "pins": [
+        { "pinNumber": "1", "pinName": "+", "net": "PWM_G" },
+        { "pinNumber": "2", "pinName": "-", "net": "GND" }
+      ]
+    },
+    {
+      "primitiveId": "e_buck_s1",
+      "designator": "S1",
+      "name": "SW_BUCK",
+      "value": "SW_BUCK",
+      "manufacturerPart": "SW_BUCK",
+      "deviceType": "S",
+      "pins": [
+        { "pinNumber": "1", "pinName": "N+", "net": "+12V" },
+        { "pinNumber": "2", "pinName": "N-", "net": "SW" },
+        { "pinNumber": "3", "pinName": "NC+", "net": "PWM_G" },
+        { "pinNumber": "4", "pinName": "NC-", "net": "GND" }
       ]
     },
     {
@@ -60,8 +85,8 @@
     {
       "primitiveId": "e_buck_rdcr",
       "designator": "Rdcr",
-      "name": "40mOhm",
-      "value": "40m",
+      "name": "40mΩ",
+      "value": "40mΩ",
       "deviceType": "R",
       "pins": [
         { "pinNumber": "1", "pinName": "1", "net": "N_L" },
@@ -71,8 +96,8 @@
     {
       "primitiveId": "e_buck_c1",
       "designator": "C1",
-      "name": "22uF",
-      "value": "22u",
+      "name": "22uF 25V X7R",
+      "value": "22uF 25V X7R",
       "manufacturerPart": "CL21A226MAQNNNE",
       "lcscPart": "C45783",
       "deviceType": "C",
@@ -84,8 +109,8 @@
     {
       "primitiveId": "e_buck_resr",
       "designator": "Resr",
-      "name": "50mOhm",
-      "value": "50m",
+      "name": "50mΩ",
+      "value": "50mΩ",
       "deviceType": "R",
       "pins": [
         { "pinNumber": "1", "pinName": "1", "net": "N_ESR" },
@@ -95,8 +120,8 @@
     {
       "primitiveId": "e_buck_rload",
       "designator": "Rload",
-      "name": "5Ohm",
-      "value": "5",
+      "name": "5Ω",
+      "value": "5Ω",
       "deviceType": "R",
       "pins": [
         { "pinNumber": "1", "pinName": "1", "net": "VOUT" },

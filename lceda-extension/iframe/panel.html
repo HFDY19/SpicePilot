@@ -331,6 +331,18 @@
         </div>
 
         <div id="pane-models" class="tab-pane" style="overflow-y:auto;">
+          <div id="unresolvedBar" style="display:none; background:#2a171c; border:1px solid rgba(248,113,113,0.45); border-radius:7px; padding:8px 10px; gap:6px; flex-direction:column;">
+            <div id="unresolvedMsg" style="font-size:12px; color:#fca5a5; font-weight:600;"></div>
+            <div class="row">
+              <button id="btnIgnoreUnresolved" class="btn btn-xs">🚫 忽略未建模器件</button>
+              <button id="btnUseGenericMacro" class="btn btn-xs btn-amber">🧩 启用理想宏模型</button>
+              <button id="btnToggleCustomLib" class="btn btn-xs btn-primary">📎 粘贴外挂 .lib 模型</button>
+            </div>
+            <div id="customLibBox" style="display:none; flex-direction:column; gap:6px; margin-top:4px;">
+              <textarea id="customLibInput" rows="4" placeholder=".subckt MY_IC inp inn out&#10;...&#10;.ends"></textarea>
+              <button id="btnApplyCustomLib" class="btn btn-xs btn-green" style="align-self:flex-end;">✓ 应用外挂 .lib 并重校验</button>
+            </div>
+          </div>
           <table>
             <thead>
               <tr><th>位号</th><th>原理图型号</th><th>补全 SPICE 模型</th><th>匹配方式</th><th>说明</th></tr>
@@ -370,6 +382,10 @@
         <label>SpicePilot 本地桥接地址（运行 start_lceda_bridge.bat）</label>
         <input id="cfgBridgeUrl" value="http://127.0.0.1:18765" />
       </div>
+      <div>
+        <label>本地桥接安全 Token（终端启动 bridge 时显示，防本地 CSRF）</label>
+        <input id="cfgBridgeToken" placeholder="留空表示无 Token 模式，或粘贴 X-SpicePilot-Token" />
+      </div>
       <div class="grid2">
         <div>
           <label>配置模型提供方</label>
@@ -406,9 +422,13 @@
 
   const state = {
     bridgeUrl: localStorage.getItem("spicepilot_bridge_url") || "http://127.0.0.1:18765",
+    bridgeToken: localStorage.getItem("spicepilot_bridge_token") || "",
     topology: null,
     componentMap: {},
     modelCompletion: null,
+    allowGenericFallback: false,
+    customLibText: "",
+    ignoredDesignators: [],
     initialNetlist: "",
     currentNetlist: "",
     specBounds: {},
@@ -424,6 +444,15 @@
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function escHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
 
   function edaToast(msg) {
     try {
@@ -452,9 +481,13 @@
 
   async function apiFetch(path, options = {}) {
     const url = state.bridgeUrl.replace(/\/+$/, "") + path;
+    const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+    if (state.bridgeToken) {
+      headers["X-SpicePilot-Token"] = state.bridgeToken;
+    }
     const res = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
+      headers,
     });
     if (!res.ok) {
       const txt = await res.text();
@@ -531,6 +564,7 @@
           name: String(name),
           value: String(value),
           manufacturerPart: String(mpn),
+          otherProperty: other && typeof other === "object" ? { ...other } : {},
           pins: pinsOut,
         });
       }
@@ -540,6 +574,12 @@
         document_name: "Current_LCEDA_Schematic.esch",
         components: captured,
       };
+      // Reset per-case overrides so real schematic goal is freshly inferred
+      state.specBounds = {};
+      state.tunableParams = [];
+      state.objectives = {};
+      state.allowGenericFallback = false;
+      state.ignoredDesignators = [];
       edaToast(`已从嘉立创原理图采集 ${captured.length} 个器件，正在解析拓扑并补全模型...`);
       await sendTopologyToBridge(topology);
     } catch (err) {
@@ -568,6 +608,9 @@
         goal: $("goalInput").value,
         input_node: topology.input_node || null,
         output_node: topology.output_node || null,
+        allow_generic_fallback: state.allowGenericFallback,
+        custom_lib_text: state.customLibText,
+        ignored_designators: state.ignoredDesignators,
       }),
     });
 
@@ -580,11 +623,29 @@
     $("inNodeInput").value = res.input_node || "vin";
     $("docBadge").textContent = res.document_name || "已解析";
     $("analysisBadge").textContent = (res.detected_analysis || "ac").toUpperCase();
-    $("modelNotice").textContent = (res.notes || ["拓扑解析完成"]).join("\n");
+
+    // Auto-populate inferred spec_bounds / tunable_params / objectives when not preset (real LCEDA schematic!)
+    const inferred = res.inferred_plan || {};
+    if (!Object.keys(state.specBounds).length && inferred.spec_bounds) {
+      state.specBounds = inferred.spec_bounds;
+    }
+    if (!state.tunableParams.length && inferred.tunable_params) {
+      state.tunableParams = inferred.tunable_params;
+    }
+    if (!Object.keys(state.objectives).length && inferred.objectives) {
+      state.objectives = inferred.objectives;
+    }
+
+    const noteLines = [...(res.notes || ["拓扑解析完成"]), ...(inferred.notes || [])];
+    $("modelNotice").textContent = noteLines.join("\n");
     $("btnExportZip").disabled = false;
 
     renderModelTable(res.model_completion);
-    await runQuickSimulate(true);
+    if (res.model_completion && (res.model_completion.models_unresolved || []).length > 0) {
+      switchTab("models");
+    } else {
+      await runQuickSimulate(true);
+    }
   }
 
   function renderModelTable(mc) {
@@ -592,18 +653,33 @@
     tbody.innerHTML = "";
     const injected = (mc && mc.models_injected) || [];
     const present = (mc && mc.models_present) || [];
-    if (!injected.length && !present.length) {
+    const unresolved = (mc && mc.models_unresolved) || [];
+
+    const ubar = $("unresolvedBar");
+    if (unresolved.length > 0) {
+      ubar.style.display = "flex";
+      $("unresolvedMsg").textContent = `⚠ 检测到 ${unresolved.length} 个未知器件模型：${unresolved.map((u) => `${u.designator}(${u.raw_model})`).join("、")}。请选择处理方式：`;
+    } else {
+      ubar.style.display = "none";
+    }
+
+    if (!injected.length && !present.length && !unresolved.length) {
       tbody.innerHTML = '<tr><td colspan="5" style="color:var(--green);">纯无源电路（R/C/L），无需外部有源 SPICE 模型，校验通过 ✓</td></tr>';
       return;
     }
+    for (const u of unresolved) {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td><b>${escHtml(u.designator)}</b></td><td><code>${escHtml(u.raw_model)}</code></td><td><span class="tag tag-red">未解析</span></td><td>manual_required</td><td>${escHtml(u.reason)}</td>`;
+      tbody.appendChild(tr);
+    }
     for (const item of injected) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td><b>${item.designator}</b></td><td><code>${item.raw_model}</code></td><td><span class="tag tag-green">${item.resolved_model}</span></td><td>${item.match_reason}</td><td>${item.description}</td>`;
+      tr.innerHTML = `<td><b>${escHtml(item.designator)}</b></td><td><code>${escHtml(item.raw_model)}</code></td><td><span class="tag tag-green">${escHtml(item.resolved_model)}</span></td><td>${escHtml(item.match_reason)}</td><td>${escHtml(item.description)}</td>`;
       tbody.appendChild(tr);
     }
     for (const item of present) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td><b>${item.designator}</b></td><td><code>${item.model}</code></td><td><span class="tag tag-cyan">已有定义</span></td><td>existing</td><td>网表自带模型</td>`;
+      tr.innerHTML = `<td><b>${escHtml(item.designator)}</b></td><td><code>${escHtml(item.model)}</code></td><td><span class="tag tag-cyan">已有定义</span></td><td>${escHtml(item.status || "existing")}</td><td>网表或外挂库自带模型</td>`;
       tbody.appendChild(tr);
     }
   }
@@ -644,6 +720,21 @@
     $("btnFullAnalyze").disabled = true;
     $("rcaSummary").textContent = "正在并行执行极限温度 (-40~125°C)、极限负载与容差最坏角搜索及根因定位...";
     try {
+      // Re-infer spec_bounds from current one-sentence goal if empty (real schematic workflow)
+      if (!Object.keys(state.specBounds).length && $("goalInput").value.trim()) {
+        const plan = await apiFetch("/api/lceda/infer-goal", {
+          method: "POST",
+          body: JSON.stringify({
+            netlist: state.currentNetlist,
+            goal: $("goalInput").value,
+            output_node: $("outNodeInput").value.trim() || "vout",
+            input_node: $("inNodeInput").value.trim() || null,
+          }),
+        });
+        state.specBounds = plan.spec_bounds || {};
+        if (!state.tunableParams.length) state.tunableParams = plan.tunable_params || [];
+        if (!Object.keys(state.objectives).length) state.objectives = plan.objectives || {};
+      }
       const res = await apiFetch("/api/lceda/analyze", {
         method: "POST",
         body: JSON.stringify({
@@ -699,13 +790,14 @@
     for (const c of (rca.root_cause_components || []).slice(0, 6)) {
       const tr = document.createElement("tr");
       const badgeCls = c.contribution_pct >= 45 ? "tag-red" : (c.contribution_pct >= 20 ? "tag-amber" : "tag-cyan");
+      const netsStr = (c.connected_nets || []).join(", ");
       tr.innerHTML = `
-        <td>#${c.rank}</td>
-        <td><b>${c.designator}</b> <span style="color:var(--muted);font-size:11px;">(${c.value})</span></td>
-        <td><span class="tag ${badgeCls}">${c.contribution_pct}%</span></td>
-        <td><code>${(c.connected_nets || []).join(", ")}</code></td>
-        <td style="font-size:11px;">${c.suggested_fix_zh}</td>
-        <td><button class="btn btn-xs btn-amber btn-hl-row" data-pid="${c.primitive_id}" data-des="${c.designator}" data-nets="${(c.connected_nets || []).join(",")}">🎯 高亮</button></td>
+        <td>#${escHtml(c.rank)}</td>
+        <td><b>${escHtml(c.designator)}</b> <span style="color:var(--muted);font-size:11px;">(${escHtml(c.value)})</span></td>
+        <td><span class="tag ${badgeCls}">${escHtml(c.contribution_pct)}%</span></td>
+        <td><code>${escHtml(netsStr)}</code></td>
+        <td style="font-size:11px;">${escHtml(c.suggested_fix_zh)}</td>
+        <td><button class="btn btn-xs btn-amber btn-hl-row" data-pid="${escHtml(c.primitive_id)}" data-des="${escHtml(c.designator)}" data-nets="${escHtml((c.connected_nets || []).join(","))}">🎯 高亮</button></td>
       `;
       tbody.appendChild(tr);
     }
@@ -715,7 +807,7 @@
     for (const n of (rca.critical_nodes || []).slice(0, 5)) {
       const b = document.createElement("button");
       b.className = "btn btn-xs";
-      b.innerHTML = `<span class="tag ${n.risk_level === "high" ? "tag-red" : "tag-amber"}">${n.net}</span> ${n.role} (${n.connected_components.join("/")})`;
+      b.innerHTML = `<span class="tag ${n.risk_level === "high" ? "tag-red" : "tag-amber"}">${escHtml(n.net)}</span> ${escHtml(n.role)} (${escHtml((n.connected_components || []).join("/"))})`;
       b.addEventListener("click", () => highlightInSchematic([], [n.net], `网络节点 ${n.net}`));
       nodeDiv.appendChild(b);
     }
@@ -754,8 +846,9 @@
         method: "POST",
         body: JSON.stringify({
           netlist: state.currentNetlist,
-          tunable_params: state.tunableParams.length ? state.tunableParams : undefined,
-          objectives: Object.keys(state.objectives).length ? state.objectives : undefined,
+          goal: $("goalInput").value,
+          tunable_params: state.tunableParams.length ? state.tunableParams : null,
+          objectives: Object.keys(state.objectives).length ? state.objectives : null,
           output_node: $("outNodeInput").value.trim() || "vout",
           input_node: $("inNodeInput").value.trim() || null,
           snap_e_series: $("eSeriesSelect").value,
@@ -852,24 +945,24 @@
       const meta = state.componentMap[r.designator] || {};
       const tr = document.createElement("tr");
       tr.innerHTML = `
-        <td><b>${r.designator}</b></td>
-        <td><code>${meta.primitiveId || "-"}</code></td>
-        <td><code>${r.old_value}</code></td>
-        <td><b style="color:${r.changed ? "var(--green)" : "var(--muted)"}">${r.new_value}</b></td>
-        <td>${r.delta_pct !== null ? (r.delta_pct > 0 ? "+" : "") + r.delta_pct + "%" : "-"}</td>
-        <td style="font-size:11px;">${r.procurement_note}</td>
+        <td><b>${escHtml(r.designator)}</b></td>
+        <td><code>${escHtml(meta.primitiveId || "-")}</code></td>
+        <td><code>${escHtml(r.old_value)}</code></td>
+        <td><b style="color:${r.changed ? "var(--green)" : "var(--muted)"}">${escHtml(r.new_value)}</b></td>
+        <td>${r.delta_pct !== null && r.delta_pct !== undefined ? escHtml((r.delta_pct > 0 ? "+" : "") + r.delta_pct + "%") : "-"}</td>
+        <td style="font-size:11px;">${escHtml(r.procurement_note)}</td>
       `;
       tbody.appendChild(tr);
     }
     $("btnWriteBack").disabled = state.latestChanges.length === 0;
   }
 
-  // Write Verified Component Values Back to Active LCEDA Pro Schematic
+  // Write Verified Component Values Back to Active LCEDA Pro Schematic (merging original otherProperty!)
   async function writeBackToSchematic() {
     if (!state.latestChanges.length) return;
     if (!EDA || !EDA.sch_PrimitiveComponent) {
       const summary = state.latestChanges.map((c) => `${c.designator}: ${c.old_value} -> ${c.new_value}`).join("；");
-      appendLog(`[原理图回写预览] 待回写嘉立创原理图参数：${summary}`);
+      appendLog(`[原理图回写预览] 待回写嘉立创原理图参数（保留原 otherProperty 字段）：${summary}`);
       switchTab("log");
       return;
     }
@@ -877,11 +970,29 @@
     for (const ch of state.latestChanges) {
       const meta = state.componentMap[ch.designator];
       if (!meta || !meta.primitiveId || String(meta.primitiveId).startsWith("sim_")) continue;
+      // Preserve existing otherProperty (LCSC Part, Footprint, Manufacturer, etc.) before merging Value!
+      let existingProps = (meta.otherProperty && typeof meta.otherProperty === "object") ? { ...meta.otherProperty } : {};
+      try {
+        const liveComp = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
+        if (liveComp && typeof liveComp.getState_OtherProperty === "function") {
+          const liveProps = liveComp.getState_OtherProperty();
+          if (liveProps && typeof liveProps === "object") {
+            existingProps = { ...existingProps, ...liveProps };
+          }
+        }
+      } catch (_e) {}
+
+      const mergedProps = { ...existingProps, Value: ch.new_value };
+      if ("Resistance" in existingProps) mergedProps.Resistance = ch.new_value;
+      if ("Capacitance" in existingProps) mergedProps.Capacitance = ch.new_value;
+      if ("Inductance" in existingProps) mergedProps.Inductance = ch.new_value;
+
       try {
         await EDA.sch_PrimitiveComponent.modify(meta.primitiveId, {
           name: ch.new_value,
-          otherProperty: { Value: ch.new_value },
+          otherProperty: mergedProps,
         });
+        meta.otherProperty = mergedProps;
         okCount += 1;
       } catch (_err) {
         try {
@@ -889,14 +1000,16 @@
           if (comp && typeof comp.toAsync === "function") {
             const ac = comp.toAsync();
             if (typeof ac.setState_Name === "function") ac.setState_Name(ch.new_value);
+            if (typeof ac.setState_OtherProperty === "function") ac.setState_OtherProperty(mergedProps);
             await ac.done();
+            meta.otherProperty = mergedProps;
             okCount += 1;
           }
         } catch (_err2) {}
       }
     }
-    edaToast(`已成功将 ${okCount} 个闭环验证器件参数回写至嘉立创原理图！`);
-    appendLog(`[原理图回写成功] 已将 ${okCount} 个器件参数同步更新到嘉立创 EDA 画布。`);
+    edaToast(`已成功将 ${okCount} 个闭环验证器件参数回写至嘉立创原理图（完整保留原有属性）！`);
+    appendLog(`[原理图回写成功] 已将 ${okCount} 个器件参数同步更新到嘉立创 EDA 画布（已合并保留原 otherProperty）。`);
   }
 
   async function exportReproducibleZip() {
@@ -1046,9 +1159,29 @@
     highlightInSchematic([btn.dataset.pid], nets, btn.dataset.des);
   });
 
+  // Unresolved model resolution buttons
+  $("btnIgnoreUnresolved").addEventListener("click", async () => {
+    const unresolved = (state.modelCompletion && state.modelCompletion.models_unresolved) || [];
+    state.ignoredDesignators = [...new Set([...state.ignoredDesignators, ...unresolved.map((u) => u.designator)])];
+    if (state.topology) await sendTopologyToBridge(state.topology);
+  });
+  $("btnUseGenericMacro").addEventListener("click", async () => {
+    state.allowGenericFallback = true;
+    if (state.topology) await sendTopologyToBridge(state.topology);
+  });
+  $("btnToggleCustomLib").addEventListener("click", () => {
+    const box = $("customLibBox");
+    box.style.display = box.style.display === "none" ? "flex" : "none";
+  });
+  $("btnApplyCustomLib").addEventListener("click", async () => {
+    state.customLibText = $("customLibInput").value || "";
+    if (state.topology) await sendTopologyToBridge(state.topology);
+  });
+
   // Config Modal
   $("btnOpenConfig").addEventListener("click", () => {
     $("cfgBridgeUrl").value = state.bridgeUrl;
+    $("cfgBridgeToken").value = state.bridgeToken;
     $("cfgProvider").value = $("providerSelect").value;
     $("cfgMsg").textContent = "";
     $("configModal").classList.add("open");
@@ -1056,7 +1189,9 @@
   $("btnCloseConfig").addEventListener("click", () => $("configModal").classList.remove("open"));
   $("btnSaveProvider").addEventListener("click", async () => {
     state.bridgeUrl = $("cfgBridgeUrl").value.trim() || "http://127.0.0.1:18765";
+    state.bridgeToken = $("cfgBridgeToken").value.trim();
     localStorage.setItem("spicepilot_bridge_url", state.bridgeUrl);
+    localStorage.setItem("spicepilot_bridge_token", state.bridgeToken);
     try {
       await apiFetch("/api/config/provider", {
         method: "POST",

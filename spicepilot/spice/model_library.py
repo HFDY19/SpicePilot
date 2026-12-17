@@ -1,4 +1,4 @@
-"""Curated ngspice-verified SPICE model/subcircuit library with auto-completion & validation."""
+"""Curated ngspice-verified SPICE model/subcircuit library with safe auto-completion & validation."""
 
 from __future__ import annotations
 
@@ -98,6 +98,13 @@ MODEL_LIBRARY: dict[str, dict[str, str]] = {
             ".ends OPAMP_GENERIC"
         ),
     },
+    # --- Switches ---
+    "SW_BUCK": {
+        "kind": "model",
+        "category": "switch",
+        "description": "Voltage-Controlled Buck High-Side Power Switch (Ron=50mΩ, Roff=1MΩ, Vt=2.5V)",
+        "spice": ".model SW_BUCK SW(Ron=0.05 Roff=1meg Vt=2.5 Vh=0.1)",
+    },
     # --- Diodes ---
     "1N4148": {
         "kind": "model",
@@ -120,7 +127,7 @@ MODEL_LIBRARY: dict[str, dict[str, str]] = {
     "SS34": {
         "kind": "model",
         "category": "diode",
-        "description": "Schottky Power Rectifier (40V / 3A, low Vf)",
+        "description": "Schottky Power Rectifier (40V / 3A, low Vf ~0.35V)",
         "spice": ".model SS34 D(IS=18u RS=0.032 N=1.06 BV=40 IBV=2m CJO=220p VJ=0.4 M=0.48 EG=0.69 XTI=2)",
     },
     "BAV99": {
@@ -254,7 +261,16 @@ MODEL_LIBRARY: dict[str, dict[str, str]] = {
     },
 }
 
-# Prefix / family alias mapping for common LCSC / manufacturer orderable part numbers
+# Exact-only aliases for short SMD markings (prevents substring false-positives like M7 inside LM7805/STM32)
+_EXACT_ALIASES: dict[str, str] = {
+    "M7": "1N4007",
+    "M4": "1N4007",
+    "A7": "BAV99",
+    "T4": "1N4148",
+    "S4": "1N5819",
+}
+
+# Safe prefix-only family aliases (matches start of part number only, never arbitrary mid-string!)
 _ALIAS_PREFIXES: list[tuple[str, str]] = [
     ("LM358", "LM358"),
     ("LM258", "LM358"),
@@ -267,10 +283,10 @@ _ALIAS_PREFIXES: list[tuple[str, str]] = [
     ("OPA2134", "OPA2134"),
     ("OPA2188", "OPA2134"),
     ("OPAMP", "OPAMP_GENERIC"),
+    ("SW_BUCK", "SW_BUCK"),
     ("1N4148", "1N4148"),
     ("LL4148", "1N4148"),
     ("1N4007", "1N4007"),
-    ("M7", "1N4007"),
     ("1N5819", "1N5819"),
     ("SS14", "1N5819"),
     ("SS24", "SS34"),
@@ -300,31 +316,52 @@ _ALIAS_PREFIXES: list[tuple[str, str]] = [
 ]
 
 
-def match_model_name(raw_name: str, comp_kind: str = "") -> tuple[str | None, str]:
-    """Resolve an EDA/SPICE part name (e.g. 'LM358DR', 'SS34-E3') to a built-in SPICE model."""
+def match_model_name(
+    raw_name: str,
+    comp_kind: str = "",
+    allow_generic_fallback: bool = False,
+) -> tuple[str | None, str]:
+    """Resolve an EDA/SPICE part name (e.g. 'LM358DR', 'SS34-E3') to a built-in SPICE model.
+
+    By default (`allow_generic_fallback=False`), unknown ICs/active devices are NOT silently
+    mapped to generic macros so callers can surface explicit resolution choices to the user.
+    """
     cleaned = re.sub(r"[^A-Za-z0-9_.\-]", "", raw_name.strip()).upper()
-    if not cleaned:
-        cleaned = ""
+    kind = comp_kind.strip().upper()
 
     # 1. Exact library match
     if cleaned in MODEL_LIBRARY:
         return cleaned, "exact_match"
 
-    # 2. Prefix / family match (handles LCSC/manufacturer package suffixes like LM358DR, SS34-E3)
+    # 2. Exact short-marking match (e.g. M7 only when the entire part token is "M7", never inside LM7805)
+    if cleaned in _EXACT_ALIASES:
+        canonical = _EXACT_ALIASES[cleaned]
+        if kind in ("", "D") or MODEL_LIBRARY[canonical]["category"] != "diode":
+            return canonical, f"exact_alias({cleaned}->{canonical})"
+
+    # 3. Prefix-only family match (handles LCSC/manufacturer package suffixes like LM358DR, SS34-E3)
     for prefix, canonical in _ALIAS_PREFIXES:
-        if cleaned.startswith(prefix) or prefix in cleaned:
+        if cleaned.startswith(prefix):
+            # Ensure model kind is compatible with component kind (e.g. don't match subckt for D/Q/M)
+            entry_kind = MODEL_LIBRARY[canonical]["kind"]
+            if kind == "X" and entry_kind != "subckt":
+                continue
+            if kind in ("D", "Q", "M", "S") and entry_kind != "model":
+                continue
             return canonical, f"family_match({prefix}->{canonical})"
 
-    # 3. Component-type fallback
-    kind = comp_kind.strip().upper()
-    if kind == "D":
-        return "1N4148", "fallback_diode"
-    if kind == "Q":
-        return "2N3904", "fallback_bjt_npn"
-    if kind == "M":
-        return "2N7002", "fallback_nmos"
-    if kind in ("X", "U"):
-        return "OPAMP_GENERIC", "fallback_opamp"
+    # 4. Explicit opt-in generic fallback only (never silent by default!)
+    if allow_generic_fallback:
+        if kind == "D":
+            return "1N4148", "opt_in_fallback_diode"
+        if kind == "Q":
+            return "2N3904", "opt_in_fallback_bjt_npn"
+        if kind == "M":
+            return "2N7002", "opt_in_fallback_nmos"
+        if kind == "S":
+            return "SW_BUCK", "opt_in_fallback_switch"
+        if kind in ("X", "U"):
+            return "OPAMP_GENERIC", "opt_in_fallback_opamp"
 
     return None, "unresolved"
 
@@ -342,13 +379,27 @@ def list_builtin_models() -> list[dict[str, str]]:
     ]
 
 
-def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
-    """Scan a SPICE netlist for active devices (D/Q/M/X), auto-inject missing models, and validate."""
-    lines = netlist.splitlines()
+def resolve_and_complete_models(
+    netlist: str,
+    allow_generic_fallback: bool = False,
+    custom_lib_text: str = "",
+    ignored_designators: list[str] | None = None,
+) -> dict[str, Any]:
+    """Scan a SPICE netlist for active devices (D/Q/M/S/X), auto-inject verified models, and validate.
+
+    - Unrecognized ICs/devices are explicitly listed in `models_unresolved` with actionable
+      options (`ignore`, `attach_lib`, `use_generic_macro`) instead of silent substitution.
+    - `custom_lib_text`: optional user-supplied `.model`/`.subckt` SPICE library text to append.
+    - `ignored_designators`: optional list of component designators to comment out cleanly.
+    """
+    ignored_set = {d.strip().upper() for d in (ignored_designators or []) if d.strip()}
+
+    # If user attached custom .lib text, inspect its defined models/subckts too
+    combined_scan_lines = netlist.splitlines() + (custom_lib_text.splitlines() if custom_lib_text else [])
     existing_models: set[str] = set()
     existing_subckts: set[str] = set()
 
-    for raw in lines:
+    for raw in combined_scan_lines:
         s = raw.strip()
         low = s.lower()
         if low.startswith(".model "):
@@ -362,13 +413,14 @@ def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
 
     present: list[dict[str, str]] = []
     injected: list[dict[str, str]] = []
-    unresolved: list[dict[str, str]] = []
+    unresolved: list[dict[str, Any]] = []
+    ignored_list: list[str] = []
     needed_lib_keys: list[str] = []
 
     out_lines: list[str] = []
     in_subckt = False
 
-    for idx, line in enumerate(lines):
+    for idx, line in enumerate(netlist.splitlines()):
         stripped = line.strip()
         low = stripped.lower()
         if idx == 0 or not stripped or stripped.startswith("*"):
@@ -392,8 +444,14 @@ def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
             continue
 
         ref = parts[0]
-        kind = ref[0].upper()
+        ref_u = ref.upper()
+        # Allow matching either XU1 or U1 in ignored_designators
+        if ref_u in ignored_set or (ref_u.startswith("X") and ref_u[1:] in ignored_set):
+            out_lines.append(f"* [User ignored unresolved device] {line}")
+            ignored_list.append(ref)
+            continue
 
+        kind = ref_u[0]
         model_token_idx: int | None = None
         if kind == "D" and len(parts) >= 4:
             model_token_idx = 3
@@ -401,8 +459,9 @@ def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
             model_token_idx = 4
         elif kind == "M" and len(parts) >= 6:
             model_token_idx = 5
+        elif kind == "S" and len(parts) >= 6:
+            model_token_idx = 5
         elif kind == "X" and len(parts) >= 3:
-            # Subcircuit name is the last token (before any key=value params)
             for j in range(len(parts) - 1, 0, -1):
                 if "=" not in parts[j]:
                     model_token_idx = j
@@ -419,11 +478,13 @@ def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
         )
 
         if already_defined:
-            present.append({"designator": ref, "model": raw_model, "status": "existing"})
+            present.append({"designator": ref, "model": raw_model, "status": "existing_or_custom_lib"})
             out_lines.append(line)
             continue
 
-        canonical, reason = match_model_name(raw_model, comp_kind=kind)
+        canonical, reason = match_model_name(
+            raw_model, comp_kind=kind, allow_generic_fallback=allow_generic_fallback
+        )
         if canonical and canonical in MODEL_LIBRARY:
             parts[model_token_idx] = canonical
             out_lines.append(" ".join(parts))
@@ -440,7 +501,15 @@ def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
                 }
             )
         else:
-            unresolved.append({"designator": ref, "raw_model": raw_model, "kind": kind})
+            unresolved.append(
+                {
+                    "designator": ref,
+                    "raw_model": raw_model,
+                    "kind": kind,
+                    "reason": f"未在内置 SPICE 模型库中匹配到型号 `{raw_model}`（已禁止静默替换为通用宏模型）",
+                    "resolution_options": ["ignore", "attach_lib", "use_generic_macro"],
+                }
+            )
             out_lines.append(line)
 
     # Inject model definitions right before .end
@@ -456,6 +525,12 @@ def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
             lib_blocks.append(block)
             out_lines.append(block)
 
+    if custom_lib_text and custom_lib_text.strip():
+        out_lines.append("")
+        out_lines.append("* === User-Attached Custom SPICE Library (.lib) ===")
+        out_lines.append(custom_lib_text.strip())
+        lib_blocks.append(custom_lib_text.strip())
+
     out_lines.append(".end")
     completed_netlist = "\n".join(out_lines) + "\n"
 
@@ -463,8 +538,15 @@ def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
         f"{item['designator']}: 原型号 `{item['raw_model']}` 缺少 SPICE 模型 → 自动补全 `{item['resolved_model']}` ({item['description']})"
         for item in injected
     ]
-    if not injected and present:
-        notes.append(f"所有有源器件模型均已在网表中定义（共 {len(present)} 个）")
+    if ignored_list:
+        notes.append(f"已按用户选择忽略未建模器件：{', '.join(ignored_list)}")
+    if unresolved:
+        names = ", ".join(f"{u['designator']}({u['raw_model']})" for u in unresolved)
+        notes.append(
+            f"⚠ 检测到 {len(unresolved)} 个未解析模型：{names}。请选择【忽略该器件】、【外挂 .lib 模型】或【启用理想宏模型】。"
+        )
+    elif not injected and present:
+        notes.append(f"所有有源器件模型均已在网表或外挂库中定义（共 {len(present)} 个）")
 
     return {
         "ok": len(unresolved) == 0,
@@ -472,6 +554,7 @@ def resolve_and_complete_models(netlist: str) -> dict[str, Any]:
         "models_present": present,
         "models_injected": injected,
         "models_unresolved": unresolved,
+        "ignored_designators": ignored_list,
         "model_lib_text": "\n\n".join(lib_blocks) + ("\n" if lib_blocks else ""),
         "notes": notes,
     }
