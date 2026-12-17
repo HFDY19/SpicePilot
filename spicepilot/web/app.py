@@ -38,11 +38,22 @@ from spicepilot.spice.boundary_rca import (
     search_failure_boundaries,
 )
 from spicepilot.spice.eda_bridge import generate_bom_diff, sanitize_eda_netlist
-from spicepilot.spice.lceda_topology import infer_goal_plan, load_lceda_file, topology_to_spice
+from spicepilot.spice.lceda_topology import (
+    infer_goal_plan,
+    load_lceda_file,
+    slice_subcircuit_topology,
+    topology_to_spice,
+)
+from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
 from spicepilot.spice.metrics import extract_metrics
-from spicepilot.spice.model_library import resolve_and_complete_models
+from spicepilot.spice.model_library import (
+    resolve_and_complete_models,
+    synthesize_datasheet_model,
+)
 from spicepilot.spice.parser import validate_netlist
+from spicepilot.spice.pcb_parasitics import compare_pre_post_layout
 from spicepilot.spice.plotter import extract_chart_series
+from spicepilot.spice.soa_stress import run_soa_derating_check
 from spicepilot.tools.registry import list_example_circuits, load_example_circuit
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -208,6 +219,7 @@ class OptimizeRequest(BaseModel):
     output_node: str = "out"
     input_node: str | None = None
     snap_e_series: str = "E24"
+    prefer_lcsc_basic: bool = False
     max_evals: int = Field(default=35, ge=8, le=80)
 
 
@@ -325,10 +337,16 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
     )
 
     _ALLOWED_ORIGIN_RE = re.compile(
-        r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|file://.*|app://.*|null|https://(?:pro\.)?(?:lceda\.cn|easyeda\.com))$",
+        r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|file://.*|app://.*|https://(?:pro\.)?(?:lceda\.cn|easyeda\.com))$",
         re.IGNORECASE,
     )
-    _TOKEN_PROTECTED_PATHS = {"/api/config/provider", "/api/config/test", "/api/lceda/export-project"}
+    # Protect API-key mutations AND paid LLM execution endpoints consistently; local project export stays smooth
+    _TOKEN_PROTECTED_PATHS = {
+        "/api/config/provider",
+        "/api/config/test",
+        "/api/agent/stream",
+        "/api/compare",
+    }
 
     app.add_middleware(
         CORSMiddleware,
@@ -341,23 +359,34 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
     @app.middleware("http")
     async def bridge_security_middleware(request: Request, call_next: Any) -> Any:
         origin = request.headers.get("origin")
-        if origin and not _ALLOWED_ORIGIN_RE.match(origin):
-            return JSONResponse(
-                status_code=403,
-                content={"detail": f"Blocked untrusted cross-origin request from Origin: {origin}"},
-            )
         expected_token = os.getenv("SPICEPILOT_BRIDGE_TOKEN", "").strip()
+        provided = request.headers.get("x-spicepilot-token", "").strip()
+        token_valid = bool(expected_token and provided and secrets.compare_digest(provided, expected_token))
+
+        if origin:
+            if origin.lower() == "null":
+                # Only allow Origin: null (e.g. sandboxed/Electron iframe) if valid token provided or --no-token mode
+                if expected_token and not token_valid and request.method != "OPTIONS":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Origin 'null' requires a valid X-SpicePilot-Token when bridge token auth is enabled."},
+                    )
+            elif not _ALLOWED_ORIGIN_RE.match(origin):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": f"Blocked untrusted cross-origin request from Origin: {origin}"},
+                )
+
         if (
             expected_token
             and request.method != "OPTIONS"
             and request.url.path in _TOKEN_PROTECTED_PATHS
+            and not token_valid
         ):
-            provided = request.headers.get("x-spicepilot-token", "").strip()
-            if not provided or not secrets.compare_digest(provided, expected_token):
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "Missing or invalid X-SpicePilot-Token for protected bridge endpoint."},
-                )
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Missing or invalid X-SpicePilot-Token for protected bridge endpoint."},
+            )
         return await call_next(request)
 
     config: SpicePilotConfig = initial_config or load_config(PROJECT_ROOT / ".env")
@@ -611,6 +640,7 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
                     input_node=_clean_opt(req.input_node),
                     snap_e_series=req.snap_e_series,
                     max_evals=req.max_evals,
+                    prefer_lcsc_basic=req.prefer_lcsc_basic,
                     dll_override=config.ngspice_dll_path,
                     bin_override=config.ngspice_bin_path,
                 )
@@ -1028,6 +1058,78 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
         if not target.is_relative_to(root) or not target.is_file():
             raise HTTPException(status_code=404, detail="Reproducible package not found.")
         return FileResponse(str(target), media_type="application/zip", filename=zip_filename)
+
+    @app.post("/api/lceda/slice")
+    async def api_lceda_slice(payload: dict[str, Any]) -> dict[str, Any]:
+        topo = payload.get("topology")
+        if not isinstance(topo, dict):
+            raise HTTPException(status_code=400, detail="Missing 'topology' object.")
+        return slice_subcircuit_topology(
+            topology=topo,
+            selected_primitive_ids=payload.get("selected_primitive_ids"),
+            target_net=_clean_opt(payload.get("target_net")),
+            max_hops=int(payload.get("max_hops", 2)),
+        )
+
+    @app.post("/api/lceda/soa-check")
+    async def api_lceda_soa_check(payload: dict[str, Any]) -> dict[str, Any]:
+        net = str(payload.get("netlist") or "")
+        if not net.strip():
+            raise HTTPException(status_code=400, detail="Empty netlist.")
+        return await asyncio.to_thread(
+            run_soa_derating_check,
+            netlist=net,
+            topology_map=payload.get("topology_map"),
+            max_v_ratio=float(payload.get("max_v_ratio", 0.70)),
+            max_p_ratio=float(payload.get("max_p_ratio", 0.50)),
+            dll_override=config.ngspice_dll_path,
+            bin_override=config.ngspice_bin_path,
+        )
+
+    @app.post("/api/lceda/lcsc-match")
+    async def api_lceda_lcsc_match(payload: dict[str, Any]) -> dict[str, Any]:
+        kind = str(payload.get("kind") or "R")
+        value = str(payload.get("value") or "")
+        if not value.strip():
+            raise HTTPException(status_code=400, detail="Missing value.")
+        return match_lcsc_basic_part(
+            kind=kind,
+            value_str=value,
+            min_voltage_v=float(payload.get("min_voltage_v", 0.0)),
+            min_power_w=float(payload.get("min_power_w", 0.0)),
+            prefer_c0g=bool(payload.get("prefer_c0g", False)),
+        )
+
+    @app.post("/api/lceda/synthesize-model")
+    async def api_lceda_synthesize_model(payload: dict[str, Any]) -> dict[str, Any]:
+        part_name = str(payload.get("part_name") or "").strip()
+        category = str(payload.get("category") or "opamp").strip()
+        specs = payload.get("specs") or {}
+        if not part_name:
+            raise HTTPException(status_code=400, detail="part_name is required.")
+        return await asyncio.to_thread(
+            synthesize_datasheet_model,
+            part_name=part_name,
+            category=category,
+            specs=specs,
+            verify=bool(payload.get("verify", True)),
+        )
+
+    @app.post("/api/lceda/pcb-parasitics")
+    async def api_lceda_pcb_parasitics(payload: dict[str, Any]) -> dict[str, Any]:
+        net = str(payload.get("netlist") or "")
+        trace_specs = payload.get("trace_specs") or []
+        if not net.strip() or not trace_specs:
+            raise HTTPException(status_code=400, detail="Both netlist and trace_specs are required.")
+        return await asyncio.to_thread(
+            compare_pre_post_layout,
+            netlist=net,
+            trace_specs=trace_specs,
+            output_node=_clean_opt(payload.get("output_node")) or "out",
+            input_node=_clean_opt(payload.get("input_node")),
+            dll_override=config.ngspice_dll_path,
+            bin_override=config.ngspice_bin_path,
+        )
 
     return app
 

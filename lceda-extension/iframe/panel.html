@@ -214,9 +214,12 @@
           <span id="docBadge" class="tag tag-cyan">未加载</span>
         </div>
         <div class="row">
-          <button id="btnCaptureEda" class="btn btn-primary" style="flex:1">📥 读取当前嘉立创原理图</button>
-          <select id="caseSelect" style="width: 155px;" title="加载内置嘉立创拓扑测试案例">
-            <option value="">内置嘉立创案例...</option>
+          <button id="btnCaptureEda" class="btn btn-primary" style="flex:1">📥 读当前原理图</button>
+          <button id="btnCaptureSlice" class="btn btn-amber" title="仅仿真嘉立创画布中框选的局部子电路">✂️ 仅读框选</button>
+        </div>
+        <div class="row">
+          <select id="caseSelect" style="flex:1;" title="加载内置嘉立创拓扑测试案例">
+            <option value="">或加载内置嘉立创案例...</option>
           </select>
         </div>
         <div id="modelNotice" class="log-box" style="max-height: 82px;">点击「读取当前嘉立创原理图」直读当前打开的原理图器件与引脚网络，或选择内置嘉立创原理图案例。</div>
@@ -256,6 +259,12 @@
             <label>参考输入节点</label>
             <input id="inNodeInput" value="vin" />
           </div>
+        </div>
+        <div class="row" style="font-size:11px; color:var(--green);">
+          <label style="display:inline-flex; align-items:center; gap:5px; margin:0; cursor:pointer; color:var(--green);">
+            <input id="chkLcscBasic" type="checkbox" checked style="width:auto;" />
+            🛒 优先嘉立创 SMT 基础库 (0元换料费，回写时同步 LCSC 编号)
+          </label>
         </div>
         <div class="row">
           <button id="btnFullAnalyze" class="btn btn-primary" style="flex:1">🚀 极限边界搜索 & 根因定位</button>
@@ -311,11 +320,13 @@
 
       <!-- Tabbed RCA / Models / AI Log / BOM ECO -->
       <div class="card" style="flex:1; min-height: 220px;">
-        <div class="tabs">
-          <button class="tab active" data-tab="rca">🎯 根因定位（器件 + 节点）</button>
-          <button class="tab" data-tab="models">🧩 SPICE 模型补全校验</button>
-          <button class="tab" data-tab="log">🤖 AI 闭环日志与报告</button>
-          <button class="tab" data-tab="bom">📦 参数回写与 BOM 变更</button>
+        <div class="tabs" style="flex-wrap:wrap;">
+          <button class="tab active" data-tab="rca">🎯 根因定位</button>
+          <button class="tab" data-tab="soa">🔥 SOA 降额</button>
+          <button class="tab" data-tab="models">🧩 模型/合成</button>
+          <button class="tab" data-tab="pcb">🧲 PCB 寄生</button>
+          <button class="tab" data-tab="bom">📦 BOM/基础库</button>
+          <button class="tab" data-tab="log">🤖 AI 日志</button>
         </div>
 
         <div id="pane-rca" class="tab-pane active" style="overflow-y:auto;">
@@ -330,7 +341,51 @@
           <div id="rcaNodeList" class="row"></div>
         </div>
 
+        <div id="pane-soa" class="tab-pane" style="overflow-y:auto;">
+          <div class="row" style="justify-content:space-between;">
+            <span id="soaSummary" style="font-size:12px; color:var(--cyan);">审查每个器件的峰值电压、有效功耗与 MLCC 直流偏压衰减，防止上板烧毁。</span>
+            <div class="row">
+              <button id="btnRunSoa" class="btn btn-xs btn-amber">🔥 运行 SOA 降额审查</button>
+              <button id="btnHighlightSoa" class="btn btn-xs btn-primary" disabled>🎯 画布高亮风险器件</button>
+            </div>
+          </div>
+          <table>
+            <thead>
+              <tr><th>位号</th><th>峰值电压</th><th>平均功耗</th><th>MLCC 有效%</th><th>状态</th><th>审查意见</th></tr>
+            </thead>
+            <tbody id="soaBody">
+              <tr><td colspan="6" style="color:var(--muted);">点击「运行 SOA 降额审查」执行硬件安全工作区校验。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div id="pane-pcb" class="tab-pane" style="overflow-y:auto;">
+          <div class="row">
+            <div style="width:90px;"><label>目标网络</label><input id="pcbNet" value="sw" /></div>
+            <div style="width:85px;"><label>线长 (mm)</label><input id="pcbLen" type="number" value="30" /></div>
+            <div style="width:85px;"><label>线宽 (mm)</label><input id="pcbWid" type="number" step="0.05" value="0.35" /></div>
+            <div style="width:70px;"><label>过孔数</label><input id="pcbVias" type="number" value="2" /></div>
+            <button id="btnRunPcb" class="btn btn-xs btn-primary" style="margin-top:14px;">🧲 Pre/Post-Layout 对比</button>
+          </div>
+          <div id="pcbResultBox" class="log-box" style="max-height:145px;">输入关键功率/敏感网络走线参数（或由 PCB 走线估算），一键对比理想原理图 vs 含 PCB 寄生电感/电阻/电容后的波形振铃与压降。</div>
+        </div>
+
         <div id="pane-models" class="tab-pane" style="overflow-y:auto;">
+          <div style="background:var(--card); border:1px solid var(--border); border-radius:7px; padding:7px 9px; display:flex; flex-direction:column; gap:6px;">
+            <div class="card-title" style="font-size:11px;"><span>🧪 Datasheet 参数化宏模型合成与自检</span></div>
+            <div class="row">
+              <input id="synName" placeholder="型号 如 SGM358" style="width:110px;" value="SGM358" />
+              <select id="synCat" style="width:95px;">
+                <option value="opamp">运放</option>
+                <option value="ldo">LDO</option>
+                <option value="nmos">NMOS</option>
+                <option value="diode">二极管</option>
+              </select>
+              <input id="synSpecs" placeholder='{"gbw_hz": 1400000, "pins": 5}' style="flex:1;" value='{"gbw_hz": 1400000, "aol": 100000, "pins": 5}' />
+              <button id="btnSynthModel" class="btn btn-xs btn-green">⚡ 合成并自检</button>
+            </div>
+            <div id="synResult" style="font-size:11px; color:var(--green);"></div>
+          </div>
           <div id="unresolvedBar" style="display:none; background:#2a171c; border:1px solid rgba(248,113,113,0.45); border-radius:7px; padding:8px 10px; gap:6px; flex-direction:column;">
             <div id="unresolvedMsg" style="font-size:12px; color:#fca5a5; font-weight:600;"></div>
             <div class="row">
@@ -360,10 +415,10 @@
         <div id="pane-bom" class="tab-pane" style="overflow-y:auto;">
           <table>
             <thead>
-              <tr><th>位号</th><th>图元 ID</th><th>原值</th><th>优化后值</th><th>变化%</th><th>推荐标准规格</th></tr>
+              <tr><th>位号</th><th>原值 → 优化值</th><th>变化%</th><th>立创基础库</th><th>推荐规格</th></tr>
             </thead>
             <tbody id="bomBody">
-              <tr><td colspan="6" style="color:var(--muted);">完成闭环参数修正后，将自动列出可回写至嘉立创原理图的器件清单。</td></tr>
+              <tr><td colspan="5" style="color:var(--muted);">完成闭环参数修正后，将自动列出可回写至嘉立创原理图的器件清单与立创 SMT 基础库编号。</td></tr>
             </tbody>
           </table>
         </div>
@@ -425,7 +480,9 @@
     bridgeToken: localStorage.getItem("spicepilot_bridge_token") || "",
     topology: null,
     componentMap: {},
+    spiceToDesignator: {},
     modelCompletion: null,
+    soaResult: null,
     allowGenericFallback: false,
     customLibText: "",
     ignoredDesignators: [],
@@ -524,14 +581,27 @@
     } catch (_e) {}
   }
 
-  // Official LCEDA Pro Schematic Topology Capture
-  async function captureCurrentSchematic() {
+  // Official LCEDA Pro Schematic Topology Capture (full sheet or box-selected subcircuit slice!)
+  async function captureCurrentSchematic(onlySelected = false) {
     if (!EDA || !EDA.sch_PrimitiveComponent) {
-      $("modelNotice").textContent = "当前不在嘉立创 EDA 专业版原理图窗口中。请选择右侧下拉框中的「内置嘉立创案例」进行验证，或将 .eext 插件导入嘉立创 EDA 专业版使用！";
+      $("modelNotice").textContent = "当前不在嘉立创 EDA 专业版原理图窗口中。请选择下方「内置嘉立创案例」进行验证，或将 .eext 插件导入嘉立创 EDA 专业版使用！";
       return;
     }
-    $("modelNotice").textContent = "正在通过 eda.sch_PrimitiveComponent.getAll() 读取当前原理图拓扑...";
+    $("modelNotice").textContent = onlySelected
+      ? "正在读取画布框选的局部子电路..."
+      : "正在通过 eda.sch_PrimitiveComponent.getAll() 读取当前原理图拓扑...";
     try {
+      let selectedIds = null;
+      if (onlySelected && EDA.sch_SelectControl && typeof EDA.sch_SelectControl.getAllSelectedPrimitives === "function") {
+        const sel = await EDA.sch_SelectControl.getAllSelectedPrimitives();
+        selectedIds = (sel || [])
+          .map((item) => String(item.getState_PrimitiveId ? item.getState_PrimitiveId() : (item.primitiveId || "")))
+          .filter(Boolean);
+        if (!selectedIds.length) {
+          $("modelNotice").textContent = "请先在嘉立创原理图画布中框选要仿真的局部电路器件，再点「仅读框选」。";
+          return;
+        }
+      }
       const comps = await EDA.sch_PrimitiveComponent.getAll();
       if (!comps || comps.length === 0) {
         $("modelNotice").textContent = "当前原理图页面未检测到任何器件，请先打开一张原理图。";
@@ -569,18 +639,26 @@
         });
       }
 
-      const topology = {
+      let topology = {
         source: "lceda_pro_extension",
-        document_name: "Current_LCEDA_Schematic.esch",
+        document_name: onlySelected ? "Selected_Subcircuit_Slice.esch" : "Current_LCEDA_Schematic.esch",
         components: captured,
       };
-      // Reset per-case overrides so real schematic goal is freshly inferred
+      if (onlySelected && selectedIds && selectedIds.length) {
+        const sliced = await apiFetch("/api/lceda/slice", {
+          method: "POST",
+          body: JSON.stringify({ topology, selected_primitive_ids: selectedIds }),
+        });
+        if (sliced.ok) {
+          topology = { ...topology, components: sliced.components, boundary_ports: sliced.boundary_ports };
+        }
+      }
       state.specBounds = {};
       state.tunableParams = [];
       state.objectives = {};
       state.allowGenericFallback = false;
       state.ignoredDesignators = [];
-      edaToast(`已从嘉立创原理图采集 ${captured.length} 个器件，正在解析拓扑并补全模型...`);
+      edaToast(`已采集 ${topology.components.length} 个器件，正在解析拓扑并补全模型...`);
       await sendTopologyToBridge(topology);
     } catch (err) {
       $("modelNotice").textContent = "读取嘉立创原理图失败：" + err.message;
@@ -615,6 +693,7 @@
     });
 
     state.componentMap = res.component_map || {};
+    state.spiceToDesignator = res.spice_to_designator || {};
     state.modelCompletion = res.model_completion || null;
     state.initialNetlist = res.spice_netlist || "";
     state.currentNetlist = res.spice_netlist || "";
@@ -852,6 +931,7 @@
           output_node: $("outNodeInput").value.trim() || "vout",
           input_node: $("inNodeInput").value.trim() || null,
           snap_e_series: $("eSeriesSelect").value,
+          prefer_lcsc_basic: Boolean($("chkLcscBasic") && $("chkLcscBasic").checked),
           max_evals: 28,
         }),
       });
@@ -880,9 +960,11 @@
     switchTab("log");
     try {
       const url = state.bridgeUrl.replace(/\/+$/, "") + "/api/agent/stream";
+      const sseHeaders = { "Content-Type": "application/json" };
+      if (state.bridgeToken) sseHeaders["X-SpicePilot-Token"] = state.bridgeToken;
       const res = await fetch(url, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: sseHeaders,
         body: JSON.stringify({
           netlist: state.currentNetlist,
           goal: $("goalInput").value,
@@ -942,14 +1024,16 @@
     const tbody = $("bomBody");
     tbody.innerHTML = "";
     for (const r of bom.rows || []) {
-      const meta = state.componentMap[r.designator] || {};
+      const origDes = state.spiceToDesignator[r.designator] || r.designator;
+      const lcscTag = r.basic_library && r.lcsc_part
+        ? `<span class="tag tag-green">${escHtml(r.lcsc_part)} 基础库</span>`
+        : (r.lcsc_part ? `<code>${escHtml(r.lcsc_part)}</code>` : "-");
       const tr = document.createElement("tr");
       tr.innerHTML = `
-        <td><b>${escHtml(r.designator)}</b></td>
-        <td><code>${escHtml(meta.primitiveId || "-")}</code></td>
-        <td><code>${escHtml(r.old_value)}</code></td>
-        <td><b style="color:${r.changed ? "var(--green)" : "var(--muted)"}">${escHtml(r.new_value)}</b></td>
+        <td><b>${escHtml(origDes)}</b></td>
+        <td><code>${escHtml(r.old_value)}</code> → <b style="color:${r.changed ? "var(--green)" : "var(--muted)"}">${escHtml(r.new_value)}</b></td>
         <td>${r.delta_pct !== null && r.delta_pct !== undefined ? escHtml((r.delta_pct > 0 ? "+" : "") + r.delta_pct + "%") : "-"}</td>
+        <td>${lcscTag}</td>
         <td style="font-size:11px;">${escHtml(r.procurement_note)}</td>
       `;
       tbody.appendChild(tr);
@@ -957,20 +1041,21 @@
     $("btnWriteBack").disabled = state.latestChanges.length === 0;
   }
 
-  // Write Verified Component Values Back to Active LCEDA Pro Schematic (merging original otherProperty!)
+  // Write Verified Component Values Back to Active LCEDA Pro Schematic (merging original otherProperty + optional LCSC Supplier Part!)
   async function writeBackToSchematic() {
     if (!state.latestChanges.length) return;
+    const syncLcsc = Boolean($("chkLcscBasic") && $("chkLcscBasic").checked);
     if (!EDA || !EDA.sch_PrimitiveComponent) {
-      const summary = state.latestChanges.map((c) => `${c.designator}: ${c.old_value} -> ${c.new_value}`).join("；");
-      appendLog(`[原理图回写预览] 待回写嘉立创原理图参数（保留原 otherProperty 字段）：${summary}`);
+      const summary = state.latestChanges.map((c) => `${state.spiceToDesignator[c.designator] || c.designator}: ${c.old_value} -> ${c.new_value}${syncLcsc && c.lcsc_part ? ` [${c.lcsc_part}]` : ""}`).join("；");
+      appendLog(`[原理图回写预览] 待回写嘉立创原理图参数（保留原 otherProperty）：${summary}`);
       switchTab("log");
       return;
     }
     let okCount = 0;
     for (const ch of state.latestChanges) {
-      const meta = state.componentMap[ch.designator];
+      const origDes = state.spiceToDesignator[ch.designator] || ch.designator;
+      const meta = state.componentMap[ch.designator] || state.componentMap[origDes];
       if (!meta || !meta.primitiveId || String(meta.primitiveId).startsWith("sim_")) continue;
-      // Preserve existing otherProperty (LCSC Part, Footprint, Manufacturer, etc.) before merging Value!
       let existingProps = (meta.otherProperty && typeof meta.otherProperty === "object") ? { ...meta.otherProperty } : {};
       try {
         const liveComp = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
@@ -986,6 +1071,10 @@
       if ("Resistance" in existingProps) mergedProps.Resistance = ch.new_value;
       if ("Capacitance" in existingProps) mergedProps.Capacitance = ch.new_value;
       if ("Inductance" in existingProps) mergedProps.Inductance = ch.new_value;
+      if (syncLcsc && ch.lcsc_part) {
+        mergedProps["Supplier Part"] = ch.lcsc_part;
+        mergedProps["LCSC Part"] = ch.lcsc_part;
+      }
 
       try {
         await EDA.sch_PrimitiveComponent.modify(meta.primitiveId, {
@@ -1009,7 +1098,96 @@
       }
     }
     edaToast(`已成功将 ${okCount} 个闭环验证器件参数回写至嘉立创原理图（完整保留原有属性）！`);
-    appendLog(`[原理图回写成功] 已将 ${okCount} 个器件参数同步更新到嘉立创 EDA 画布（已合并保留原 otherProperty）。`);
+    appendLog(`[原理图回写成功] 已将 ${okCount} 个器件参数同步更新到嘉立创 EDA 画布。`);
+  }
+
+  async function runSoaCheck() {
+    state.currentNetlist = $("netlistInput").value;
+    $("btnRunSoa").disabled = true;
+    try {
+      const res = await apiFetch("/api/lceda/soa-check", {
+        method: "POST",
+        body: JSON.stringify({ netlist: state.currentNetlist, topology_map: state.componentMap }),
+      });
+      state.soaResult = res;
+      $("soaSummary").textContent = res.summary_zh || "";
+      const tbody = $("soaBody");
+      tbody.innerHTML = "";
+      for (const it of res.items || []) {
+        const cls = it.status === "FAIL" ? "tag-red" : (it.status === "WARNING" ? "tag-amber" : "tag-green");
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><b>${escHtml(it.designator)}</b> (${escHtml(it.value)})</td>
+          <td>${escHtml(it.v_peak_v)} V</td>
+          <td>${it.kind === "R" ? escHtml((it.p_avg_w * 1000).toFixed(1)) + " mW" : "-"}</td>
+          <td>${it.dc_bias_eff_pct !== null && it.dc_bias_eff_pct !== undefined ? escHtml(it.dc_bias_eff_pct) + "%" : "-"}</td>
+          <td><span class="tag ${cls}">${escHtml(it.status)}</span></td>
+          <td style="font-size:11px;">${escHtml(it.diagnosis_zh)}</td>
+        `;
+        tbody.appendChild(tr);
+      }
+      $("btnHighlightSoa").disabled = !((res.highlight_targets && res.highlight_targets.designators || []).length);
+      switchTab("soa");
+    } catch (err) {
+      $("soaSummary").textContent = "SOA 审查失败：" + err.message;
+    } finally {
+      $("btnRunSoa").disabled = false;
+    }
+  }
+
+  async function runPcbCompare() {
+    state.currentNetlist = $("netlistInput").value;
+    $("btnRunPcb").disabled = true;
+    try {
+      const res = await apiFetch("/api/lceda/pcb-parasitics", {
+        method: "POST",
+        body: JSON.stringify({
+          netlist: state.currentNetlist,
+          output_node: $("outNodeInput").value.trim() || "vout",
+          input_node: $("inNodeInput").value.trim() || null,
+          trace_specs: [{
+            net: $("pcbNet").value.trim() || "sw",
+            length_mm: Number($("pcbLen").value) || 30,
+            width_mm: Number($("pcbWid").value) || 0.35,
+            vias: Number($("pcbVias").value) || 2,
+          }],
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || "PCB 寄生仿真失败");
+      drawCanvas(res.post_chart, res.pre_chart);
+      const p0 = (res.parasitic_summary || [])[0] || {};
+      $("pcbResultBox").textContent =
+        `[估算寄生参数] 网络 ${p0.net}: L=${p0.L_nh} nH, R=${p0.R_ohm} Ω, C=${p0.C_pf} pF\n` +
+        `[Pre-Layout vs Post-Layout 变化] ${res.delta_summary_zh}`;
+    } catch (err) {
+      $("pcbResultBox").textContent = "PCB 寄生对比失败：" + err.message;
+    } finally {
+      $("btnRunPcb").disabled = false;
+    }
+  }
+
+  async function runSynthesizeModel() {
+    $("btnSynthModel").disabled = true;
+    try {
+      const specs = JSON.parse($("synSpecs").value || "{}");
+      const res = await apiFetch("/api/lceda/synthesize-model", {
+        method: "POST",
+        body: JSON.stringify({
+          part_name: $("synName").value.trim() || "CUSTOM_IC",
+          category: $("synCat").value,
+          specs,
+          verify: true,
+        }),
+      });
+      if (!res.ok) throw new Error(res.error || "模型合成自检未通过");
+      state.customLibText = (state.customLibText ? state.customLibText + "\n\n" : "") + res.spice_model;
+      $("customLibInput").value = state.customLibText;
+      $("synResult").textContent = `✓ 已合成并自检通过 ${res.part_name}：${JSON.stringify(res.verification)}（已自动加入外挂 .lib）`;
+    } catch (err) {
+      $("synResult").textContent = "✕ 合成失败：" + err.message;
+    } finally {
+      $("btnSynthModel").disabled = false;
+    }
   }
 
   async function exportReproducibleZip() {
@@ -1139,14 +1317,28 @@
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
-  $("btnCaptureEda").addEventListener("click", captureCurrentSchematic);
+  $("btnCaptureEda").addEventListener("click", () => captureCurrentSchematic(false));
+  $("btnCaptureSlice").addEventListener("click", () => captureCurrentSchematic(true));
   $("caseSelect").addEventListener("change", (e) => loadCaseById(e.target.value));
+  // CRITICAL FIX: Editing one-sentence goal immediately invalidates cached specBounds/objectives so next run re-infers!
+  $("goalInput").addEventListener("input", () => {
+    state.specBounds = {};
+    state.objectives = {};
+  });
   $("btnQuickSim").addEventListener("click", () => runQuickSimulate(false));
   $("btnFullAnalyze").addEventListener("click", runBoundaryAndRca);
   $("btnSciPyFix").addEventListener("click", runSciPyFix);
   $("btnAiFix").addEventListener("click", runAiFix);
   $("btnWriteBack").addEventListener("click", writeBackToSchematic);
   $("btnExportZip").addEventListener("click", exportReproducibleZip);
+  $("btnRunSoa").addEventListener("click", runSoaCheck);
+  $("btnHighlightSoa").addEventListener("click", () => {
+    if (!state.soaResult || !state.soaResult.highlight_targets) return;
+    const h = state.soaResult.highlight_targets;
+    highlightInSchematic(h.primitive_ids, h.nets, "SOA 风险器件 " + h.designators.join("/"));
+  });
+  $("btnRunPcb").addEventListener("click", runPcbCompare);
+  $("btnSynthModel").addEventListener("click", runSynthesizeModel);
   $("btnHighlightTop").addEventListener("click", () => {
     if (!state.rcaResult || !state.rcaResult.highlight_targets) return;
     const h = state.rcaResult.highlight_targets;

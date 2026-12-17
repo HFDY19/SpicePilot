@@ -1923,6 +1923,11 @@
           <input id="cfgBaseUrl" class="field-input" placeholder="例如 https://api.deepseek.com" />
         </div>
 
+        <div class="field-group">
+          <label class="field-label" for="cfgBridgeToken">桥接安全 Token（若以 spicepilot bridge 启动则粘贴 X-SpicePilot-Token）</label>
+          <input id="cfgBridgeToken" class="field-input" placeholder="spicepilot web 模式留空即可" />
+        </div>
+
         <div class="field-grid">
           <div class="field-group">
             <label class="field-label" for="cfgPresetModel">预设模型快捷选择</label>
@@ -2417,9 +2422,14 @@
           save_env: document.getElementById("cfgSaveEnv").checked,
           set_default: document.getElementById("cfgSetDefault").checked,
         };
+        const tokEl = document.getElementById("cfgBridgeToken");
+        if (tokEl) localStorage.setItem("spicepilot_bridge_token", tokEl.value.trim());
+        const tokVal = (tokEl && tokEl.value.trim()) || localStorage.getItem("spicepilot_bridge_token") || "";
+        const authHeaders = { "Content-Type": "application/json" };
+        if (tokVal) authHeaders["X-SpicePilot-Token"] = tokVal;
         const res = await fetch("/api/config/provider", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify(payload),
         });
         const data = await res.json();
@@ -2455,9 +2465,12 @@
           api_key: document.getElementById("cfgApiKey").value.trim() || null,
           base_url: document.getElementById("cfgBaseUrl").value.trim() || null,
         };
+        const tokVal = (document.getElementById("cfgBridgeToken")?.value?.trim()) || localStorage.getItem("spicepilot_bridge_token") || "";
+        const authHeaders = { "Content-Type": "application/json" };
+        if (tokVal) authHeaders["X-SpicePilot-Token"] = tokVal;
         const res = await fetch("/api/config/test", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify(payload),
         });
         const data = await res.json();
@@ -2601,9 +2614,12 @@
       let liveBaselineMetrics = null;
 
       try {
+        const tokVal = localStorage.getItem("spicepilot_bridge_token") || "";
+        const sseHeaders = { "Content-Type": "application/json" };
+        if (tokVal) sseHeaders["X-SpicePilot-Token"] = tokVal;
         const response = await fetch("/api/agent/stream", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: sseHeaders,
           signal: state.abortController.signal,
           body: JSON.stringify({
             netlist,
@@ -2914,9 +2930,12 @@
         `<div class="trace-empty">正在并行驱动 <strong>${selected.map((p) => PROVIDER_LABELS[p]).join(" vs ")}</strong> 执行同电路真实 ngspice 闭环调参，请稍候...</div>`;
 
       try {
+        const tokVal = localStorage.getItem("spicepilot_bridge_token") || "";
+        const cmpHeaders = { "Content-Type": "application/json" };
+        if (tokVal) cmpHeaders["X-SpicePilot-Token"] = tokVal;
         const res = await fetch("/api/compare", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: cmpHeaders,
           body: JSON.stringify({
             netlist,
             goal,

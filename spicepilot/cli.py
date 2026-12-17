@@ -1183,7 +1183,9 @@ def lceda(
     )
 
     init_net = conv["spice_netlist"]
-    spec_bounds = topo.get("spec_bounds") or {}
+    inferred = conv.get("inferred_plan") or {}
+    # Fall back to inferred_plan when running on raw LCEDA JSON/.epro without preset metadata
+    spec_bounds = topo.get("spec_bounds") or inferred.get("spec_bounds") or {}
     out_node = conv["output_node"]
     in_node = conv["input_node"]
 
@@ -1218,8 +1220,8 @@ def lceda(
         report_md = ag_res.report_markdown
     else:
         console.print(f"[green]③ 启动 SciPy + ngspice 物理闭环自动寻优 ({e_series})...[/green]")
-        t_params = topo.get("tunable_params") or []
-        objs = topo.get("objectives") or {}
+        t_params = topo.get("tunable_params") or inferred.get("tunable_params") or []
+        objs = topo.get("objectives") or inferred.get("objectives") or {}
         if t_params and objs:
             opt = optimize_circuit_parameters(
                 netlist=init_net,
@@ -1228,6 +1230,7 @@ def lceda(
                 output_node=out_node,
                 input_node=in_node,
                 snap_e_series=e_series,
+                prefer_lcsc_basic=True,
                 max_evals=28,
                 dll_override=cfg.ngspice_dll_path,
                 bin_override=cfg.ngspice_bin_path,
@@ -1291,6 +1294,52 @@ def lceda(
             border_style="green",
         )
     )
+
+
+@app.command()
+def soa(
+    netlist_or_example: str = typer.Argument(..., help="Path to SPICE netlist or built-in example name."),
+    max_v_ratio: float = typer.Option(0.70, "--max-v-ratio", help="Max voltage derating ratio (default 0.70)."),
+    max_p_ratio: float = typer.Option(0.50, "--max-p-ratio", help="Max power derating ratio (default 0.50)."),
+) -> None:
+    """Run hardware SOA electrical/thermal stress & MLCC DC-bias derating check."""
+    from spicepilot.spice.soa_stress import run_soa_derating_check
+
+    cfg = load_config()
+    label, netlist_text = _resolve_netlist(netlist_or_example)
+    res = run_soa_derating_check(
+        netlist_text,
+        max_v_ratio=max_v_ratio,
+        max_p_ratio=max_p_ratio,
+        dll_override=cfg.ngspice_dll_path,
+        bin_override=cfg.ngspice_bin_path,
+    )
+    if not res.get("ok"):
+        console.print(f"[bold red]SOA check failed:[/bold red] {res.get('error')}")
+        raise typer.Exit(code=1)
+
+    t = Table(title=f"SOA Stress & Derating Check ({label}) — {res['overall_status']}", show_header=True)
+    t.add_column("Part", style="bold")
+    t.add_column("Value")
+    t.add_column("Vpeak (V)", justify="right")
+    t.add_column("Pavg (mW)", justify="right")
+    t.add_column("Bias Eff%", justify="right")
+    t.add_column("Status")
+    t.add_column("Diagnosis")
+    for it in res.get("items", []):
+        st = it["status"]
+        style = "red" if st == "FAIL" else ("yellow" if st == "WARNING" else "green")
+        t.add_row(
+            it["designator"],
+            it["value"],
+            f"{it['v_peak_v']:.3f}",
+            f"{it['p_avg_w']*1000:.1f}" if it["kind"] == "R" else "-",
+            f"{it['dc_bias_eff_pct']}%" if it["dc_bias_eff_pct"] is not None else "-",
+            f"[{style}]{st}[/{style}]",
+            it["diagnosis_zh"],
+        )
+    console.print(t)
+    console.print(f"[bold]Summary:[/bold] {res['summary_zh']}")
 
 
 if __name__ == "__main__":

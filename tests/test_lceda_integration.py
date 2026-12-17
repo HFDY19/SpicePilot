@@ -195,10 +195,12 @@ def test_step1_eda_values_pins_rails_and_unresolved_models() -> None:
     net = conv["spice_netlist"]
     assert "R1 vin vout 1meg" in net
     assert "C1 vout 0 100n" in net
-    assert "D_LED1 5v vout LED_RED" in net
-    assert "Q1 5v vout 0 2N3904" in net  # mapped by pin name C B E!
-    assert "Vpwr_5v 5v 0 DC 5" in net   # power rail auto-injected!
+    assert "D_LED1 pos5v vout LED_RED" in net
+    assert "Q1 pos5v vout 0 2N3904" in net  # mapped by pin name C B E!
+    assert "Vpwr_pos5v pos5v 0 DC 5" in net   # power rail auto-injected without ± collision!
     assert "CN1" not in net             # connector skipped!
+    assert conv["spice_to_designator"]["D_LED1"] == "LED1"
+    assert "D_LED1" in conv["component_map"]
 
     # Ignoring unresolved U9 makes it resolve cleanly
     conv_ign = topology_to_spice(topo, goal="将截止频率调至 1 kHz", ignored_designators=["U9"])
@@ -285,4 +287,126 @@ def test_step2_3axis_rca_report_and_step3_security_and_pool_speed(monkeypatch, t
         assert sim.ok
     avg_ms = ((time.perf_counter() - t0) * 1000.0) / 5.0
     assert avg_ms < 200.0, f"Resident worker pool too slow: avg {avg_ms:.1f}ms/sim"
+
+
+def test_round2_dual_rail_10f_esch_slice_lcsc_soa_pcb_and_synth(monkeypatch, tmp_path: Path) -> None:
+    from spicepilot.spice import (
+        clean_eda_value,
+        compare_pre_post_layout,
+        estimate_mlcc_dc_bias_factor,
+        infer_goal_plan,
+        match_lcsc_basic_part,
+        optimize_circuit_parameters,
+        run_soa_derating_check,
+        slice_subcircuit_topology,
+        synthesize_datasheet_model,
+    )
+    from spicepilot.spice.lceda_topology import _sanitize_node
+    from spicepilot.spice.parser import parse_eng_value
+
+    # 1. Dual-rail +12V/-12V collision fix + 10F supercap vs 10f femto + negative dB goal
+    assert _sanitize_node("+12V") == "pos12v"
+    assert _sanitize_node("-12V") == "neg12v"
+    assert clean_eda_value("10F", "C") == "10"
+    assert clean_eda_value("10f", "C") == "10f"
+    assert parse_eng_value("10F") == 10.0
+    assert abs(parse_eng_value("10f") - 1e-14) < 1e-20
+    assert parse_eng_value("4K7") == 4700.0
+    plan_neg = infer_goal_plan(
+        "* t\nVin in 0 AC 1\nR1 in out 10k\nR2 out 0 10k\n.ac dec 20 1 1meg\n.end",
+        "将增益调至 -6 dB",
+    )
+    assert plan_neg["objectives"]["dc_gain_db"]["target"] == -6.0
+
+    # 2. Native .epro containing plaintext JSON-Lines .esch
+    esch_text = "\n".join(
+        [
+            json.dumps(["COMPONENT", "e1", "R", 0, 0]),
+            json.dumps(["ATTR", "a1", "e1", "Designator", "R1"]),
+            json.dumps(["ATTR", "a2", "e1", "Value", "4K7"]),
+            json.dumps(["PIN", "p1", "e1", "1", "1", 0, 0, "VIN"]),
+            json.dumps(["PIN", "p2", "e1", "2", "2", 10, 0, "VOUT"]),
+            json.dumps(["COMPONENT", "e2", "C", 20, 0]),
+            json.dumps(["ATTR", "a3", "e2", "Designator", "C1"]),
+            json.dumps(["ATTR", "a4", "e2", "Value", "100nF 50V X7R"]),
+            json.dumps(["PIN", "p3", "e2", "1", "1", 20, 0, "VOUT"]),
+            json.dumps(["PIN", "p4", "e2", "2", "2", 20, -10, "GND"]),
+        ]
+    )
+    epro_path = tmp_path / "demo.epro"
+    with zipfile.ZipFile(epro_path, "w") as zf:
+        zf.writestr("SHEET/1/main.esch", esch_text)
+    loaded = load_lceda_file(epro_path)
+    assert len(loaded["components"]) == 2
+    conv_e = topology_to_spice(loaded, goal="截止频率 1 kHz")
+    assert conv_e["ok"] is True
+    assert "R1 vin vout 4.7k" in conv_e["spice_netlist"]
+
+    # 3. Local subcircuit slicing (isolates analog RC slice away from MCU U_MCU)
+    big_topo = {
+        "document_name": "FullBoard.esch",
+        "components": [
+            {"primitiveId": "p_mcu", "designator": "U1", "value": "STM32F103C8T6", "pins": [{"pinName": "PA0", "net": "ADC_IN"}, {"pinName": "VDD", "net": "+3V3"}]},
+            {"primitiveId": "p_r1", "designator": "R1", "value": "10k", "pins": [{"pinName": "1", "net": "SENSOR"}, {"pinName": "2", "net": "ADC_IN"}]},
+            {"primitiveId": "p_c1", "designator": "C1", "value": "100n", "pins": [{"pinName": "1", "net": "ADC_IN"}, {"pinName": "2", "net": "GND"}]},
+        ],
+    }
+    sl = slice_subcircuit_topology(big_topo, target_net="ADC_IN", max_hops=1)
+    assert sl["ok"] is True
+    sliced_des = {c["designator"] for c in sl["components"]}
+    assert sliced_des == {"R1", "C1"}
+    assert "U1" not in sliced_des
+
+    # 4. 5-pin Op-Amp single-supply clipping + Datasheet synthesizer
+    syn_op = synthesize_datasheet_model("SGM358", "opamp", {"gbw_hz": 1.4e6, "aol": 1e5, "pins": 5})
+    assert syn_op["ok"] is True
+    assert 19.5 <= syn_op["verification"]["measured_10x_gain_db"] <= 20.5
+
+    # 5. LCSC SMT Basic Library + MLCC DC bias + Joint Basic-Library Optimization
+    lcsc_r = match_lcsc_basic_part("R", "4.7k")
+    assert lcsc_r["basic_library"] is True and lcsc_r["lcsc_part"] == "C23162"
+    bias = estimate_mlcc_dc_bias_factor(22e-6, 12.0, dielectric="X5R", rated_v=16.0)
+    assert bias["effective_pct"] < 80.0
+    rc_net = (ROOT / "examples" / "rc_lowpass.cir").read_text(encoding="utf-8")
+    opt_b = optimize_circuit_parameters(
+        rc_net,
+        tunable_params=[{"name": "R1", "min": "500", "max": "20k"}],
+        objectives={"f_3db_hz": {"target": 1000.0}},
+        output_node="out",
+        snap_e_series="E24",
+        prefer_lcsc_basic=True,
+        max_evals=16,
+    )
+    assert opt_b["ok"] is True
+    assert opt_b["lcsc_recommendations"] and opt_b["estimated_extended_fee_saved_cny"] >= 20.0
+
+    # 6. SOA derating + PCB parasitics Pre/Post-Layout + AC Bandpass/PM metrics
+    topo3 = load_lceda_file(LCEDA_DIR / "case3_buck_filter_sch.json")
+    conv3 = topology_to_spice(topo3, goal=topo3["default_goal"])
+    soa = run_soa_derating_check(conv3["spice_netlist"], topology_map=conv3["component_map"])
+    assert soa["ok"] is True and soa["total_checked"] >= 4
+    pcb = compare_pre_post_layout(
+        conv3["spice_netlist"],
+        [{"net": "sw", "length_mm": 25.0, "width_mm": 0.4, "vias": 2}],
+        output_node="vout",
+    )
+    assert pcb["ok"] is True and len(pcb["parasitic_summary"]) == 1
+
+    # Bandpass AC + Phase Margin test
+    bp_net = (
+        "* Bandpass Filter\nVin in 0 AC 1\nC1 in n1 1u\nR1 n1 0 1k\nR2 n1 out 1k\nC2 out 0 10n\n"
+        ".ac dec 40 1 1meg\n.end\n"
+    )
+    sim_bp = run_spice_simulation(bp_net)
+    m_bp = extract_metrics(sim_bp, output_node="out", input_node="in")["primary"]
+    assert m_bp["filter_type"] == "bandpass"
+    assert m_bp["f_low_3db_hz"] is not None and m_bp["f_high_3db_hz"] is not None and m_bp["bandwidth_hz"] > 0
+
+    # 7. Security: Origin: null blocked when token enabled; paid /api/agent/stream protected; export allowed from localhost
+    monkeypatch.setenv("SPICEPILOT_BRIDGE_TOKEN", "tok-abc-999")
+    client = TestClient(app)
+    assert client.get("/api/status", headers={"Origin": "null"}).status_code == 403
+    assert client.get("/api/status", headers={"Origin": "null", "X-SpicePilot-Token": "tok-abc-999"}).status_code == 200
+    assert client.post("/api/agent/stream", json={"netlist": rc_net, "goal": "test"}).status_code == 401
+
 

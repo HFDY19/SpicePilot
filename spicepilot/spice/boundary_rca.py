@@ -35,13 +35,16 @@ def inject_realistic_tempcos(
     c_tc1: float = -1500e-6,
     l_tc1: float = 300e-6,
     only_designator: str | None = None,
+    dielectric_hints: dict[str, str] | None = None,
 ) -> str:
-    """Append realistic physical temperature coefficients (tc1) to top-level R/C/L components.
+    """Append realistic physical temperature coefficients (tc1/tc2) to top-level R/C/L components.
 
-    If `only_designator` is provided, only that component receives tc1 (used for temperature attribution).
+    Distinguishes C0G/NP0 (near-zero 30 ppm/°C) vs X7R/X5R (parabolic tc2 rolloff at high/low T).
+    If `only_designator` is provided, only that component receives tempcos (for temperature attribution).
     """
-    tc_map = {"R": r_tc1, "C": c_tc1, "L": l_tc1}
+    tc_map = {"R": f"tc1={r_tc1:.6g}", "L": f"tc1={l_tc1:.6g}"}
     only_u = only_designator.strip().upper() if only_designator else None
+    hints = {k.upper(): v.upper() for k, v in (dielectric_hints or {}).items()}
     out_lines: list[str] = []
     in_subckt = False
 
@@ -67,9 +70,20 @@ def inject_realistic_tempcos(
         if len(parts) >= 4:
             ref_u = parts[0].upper()
             kind = ref_u[0]
-            if (only_u is None or ref_u == only_u) and kind in tc_map and "tc1=" not in low and "tc=" not in low:
-                out_lines.append(f"{line} tc1={tc_map[kind]:.6g}")
-                continue
+            if (only_u is None or ref_u == only_u) and "tc1=" not in low and "tc=" not in low:
+                if kind in tc_map:
+                    out_lines.append(f"{line} {tc_map[kind]}")
+                    continue
+                if kind == "C":
+                    diel = hints.get(ref_u, "")
+                    if any(tag in (diel + " " + line.upper()) for tag in ("C0G", "NP0")):
+                        out_lines.append(f"{line} tc1=3e-5")
+                    elif "X5R" in (diel + " " + line.upper()):
+                        out_lines.append(f"{line} tc1={c_tc1:.6g} tc2=-2.5e-5")
+                    else:
+                        # Realistic X7R linear+parabolic drift
+                        out_lines.append(f"{line} tc1={c_tc1:.6g} tc2=-1.2e-5")
+                    continue
         out_lines.append(line)
     return "\n".join(out_lines) + "\n"
 
@@ -135,45 +149,79 @@ def _perturb_active_device_model(
     model_name: str,
     scale: float,
 ) -> tuple[str | None, str]:
-    """Perturb key active semiconductor/subcircuit parameter (Op-Amp GBW Cp, Diode RS, BJT BF)."""
+    """Per-instance isolated perturbation: clones model/subckt for ONLY `designator` so shared models aren't coupled."""
+    safe_des = re.sub(r"[^A-Za-z0-9_]", "_", designator)
+    clone_name = f"{model_name}_pert_{safe_des}"
+
+    def _rebind_instance(net: str) -> str:
+        out_lines = []
+        in_sub = False
+        for li, line in enumerate(net.splitlines()):
+            s = line.strip()
+            low = s.lower()
+            if li == 0 or not s or s.startswith("*"):
+                out_lines.append(line)
+                continue
+            if low.startswith(".subckt"):
+                in_sub = True
+                out_lines.append(line)
+                continue
+            if low.startswith(".ends"):
+                in_sub = False
+                out_lines.append(line)
+                continue
+            if not in_sub:
+                parts = s.split()
+                if parts and parts[0].upper() == designator.upper():
+                    for j in range(len(parts) - 1, 0, -1):
+                        if parts[j].upper() == model_name.upper():
+                            parts[j] = clone_name
+                            line = " ".join(parts)
+                            break
+            out_lines.append(line)
+        return "\n".join(out_lines) + "\n"
+
+    def _inject_before_end(net: str, block: str) -> str:
+        if re.search(r"(?im)^\s*\.end\s*$", net):
+            return re.sub(r"(?im)^\s*\.end\s*$", f"\n{block}\n.end", net, count=1)
+        return net.rstrip() + f"\n{block}\n.end\n"
+
     if kind == "X":
-        # Perturb internal dominant-pole Cp inside the matching .subckt (models ±15% GBW spread)
-        pat = re.compile(
-            rf"(?ims)(\.subckt\s+{re.escape(model_name)}\b.*?^Cp\s+\S+\s+\S+\s+)([^\s]+)",
+        sub_pat = re.compile(
+            rf"(?ims)^\.subckt\s+{re.escape(model_name)}\b(.*?)^\.ends(?:\s+{re.escape(model_name)})?[^\n]*",
         )
-        m = pat.search(netlist)
+        m = sub_pat.search(netlist)
         if m:
-            try:
-                old_v = parse_eng_value(m.group(2))
-                new_v = format_eng_value(old_v * scale, sig_figs=4)
-                return pat.sub(rf"\g<1>{new_v}", netlist, count=1), f"GBW/Cp({m.group(2)}->{new_v})"
-            except ValueError:
-                return None, ""
-    elif kind == "D":
-        # Perturb diode series resistance RS inside .model (models ±25% forward drop/Ron spread)
-        pat = re.compile(
-            rf"(?im)(\.model\s+{re.escape(model_name)}\s+D\([^\)]*\bRS=)([^\s\)]+)",
-        )
-        m = pat.search(netlist)
+            orig_block = m.group(0)
+            cp_pat = re.compile(r"(?im)^(Cp\s+\S+\s+\S+\s+)([^\s]+)")
+            mc = cp_pat.search(orig_block)
+            if mc:
+                try:
+                    old_v = parse_eng_value(mc.group(2))
+                    new_v = format_eng_value(old_v * scale, sig_figs=4)
+                    cloned = re.sub(rf"(?i)^(\.subckt\s+){re.escape(model_name)}\b", rf"\g<1>{clone_name}", orig_block, count=1)
+                    cloned = re.sub(rf"(?im)^(\.ends\s+){re.escape(model_name)}\b", rf"\g<1>{clone_name}", cloned)
+                    cloned = cp_pat.sub(rf"\g<1>{new_v}", cloned, count=1)
+                    return _inject_before_end(_rebind_instance(netlist), cloned), f"GBW/Cp({mc.group(2)}->{new_v})"
+                except ValueError:
+                    return None, ""
+    elif kind in ("D", "Q", "M"):
+        mod_pat = re.compile(rf"(?im)^\.model\s+{re.escape(model_name)}\s+\w+\([^\n]+\)")
+        m = mod_pat.search(netlist)
         if m:
-            try:
-                old_v = parse_eng_value(m.group(2))
-                new_v = format_eng_value(old_v * scale, sig_figs=4)
-                return pat.sub(rf"\g<1>{new_v}", netlist, count=1), f"Diode RS({m.group(2)}->{new_v})"
-            except ValueError:
-                return None, ""
-    elif kind == "Q":
-        pat = re.compile(
-            rf"(?im)(\.model\s+{re.escape(model_name)}\s+(?:NPN|PNP)\([^\)]*\bBF=)([^\s\)]+)",
-        )
-        m = pat.search(netlist)
-        if m:
-            try:
-                old_v = parse_eng_value(m.group(2))
-                new_v = format_eng_value(old_v * scale, sig_figs=4)
-                return pat.sub(rf"\g<1>{new_v}", netlist, count=1), f"BJT BF({m.group(2)}->{new_v})"
-            except ValueError:
-                return None, ""
+            orig_line = m.group(0)
+            param_key = "RS" if kind == "D" else ("BF" if kind == "Q" else "VTO")
+            pp = re.compile(rf"(?i)(\b{param_key}=)([^\s\)]+)")
+            mp = pp.search(orig_line)
+            if mp:
+                try:
+                    old_v = parse_eng_value(mp.group(2))
+                    new_v = format_eng_value(old_v * scale, sig_figs=4)
+                    cloned = re.sub(rf"(?i)^(\.model\s+){re.escape(model_name)}\b", rf"\g<1>{clone_name}", orig_line, count=1)
+                    cloned = pp.sub(rf"\g<1>{new_v}", cloned, count=1)
+                    return _inject_before_end(_rebind_instance(netlist), cloned), f"{kind} {param_key}({mp.group(2)}->{new_v})"
+                except ValueError:
+                    return None, ""
     return None, ""
 
 
@@ -231,8 +279,10 @@ def search_failure_boundaries(
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         temp_points = list(pool.map(_eval_temp, temp_grid))
 
-    failure_threshold_c: float | None = None
-    for idx in range(len(temp_points) - 1):
+    # Binary search refinement on ALL pass<->fail transitions (captures both low-temp and high-temp failure bounds!)
+    failure_thresholds_c: list[float] = []
+    base_temp_len = len(temp_points)
+    for idx in range(base_temp_len - 1):
         p0, p1 = temp_points[idx], temp_points[idx + 1]
         if p0["passed"] != p1["passed"]:
             lo_t, hi_t = p0["temp_c"], p1["temp_c"]
@@ -245,8 +295,8 @@ def search_failure_boundaries(
                     lo_t = mid_t
                 else:
                     hi_t = mid_t
-            failure_threshold_c = round(hi_t if lo_pass else lo_t, 1)
-            break
+            failure_thresholds_c.append(round(hi_t if lo_pass else lo_t, 1))
+    failure_threshold_c = failure_thresholds_c[0] if failure_thresholds_c else None
 
     temp_points.sort(key=lambda x: x["temp_c"])
     passing_temps = [p["temp_c"] for p in temp_points if p["passed"]]
@@ -283,6 +333,7 @@ def search_failure_boundaries(
         "passed_all": all(p["passed"] for p in temp_points),
         "safe_range_c": [min(passing_temps), max(passing_temps)] if passing_temps else None,
         "failure_threshold_c": failure_threshold_c,
+        "failure_thresholds_c": failure_thresholds_c,
         "worst_temp_c": worst_temp_pt["temp_c"],
         "worst_failures": worst_temp_pt["failures"],
         "worst_metrics": worst_temp_pt["primary"],
@@ -330,8 +381,9 @@ def search_failure_boundaries(
                 with ThreadPoolExecutor(max_workers=max_workers) as pool:
                     load_pts = list(pool.map(_eval_load, multipliers))
 
-                fail_load_thresh: str | None = None
-                for idx in range(len(load_pts) - 1):
+                fail_load_thresholds: list[str] = []
+                base_ld_len = len(load_pts)
+                for idx in range(base_ld_len - 1):
                     p0, p1 = load_pts[idx], load_pts[idx + 1]
                     if p0["passed"] != p1["passed"]:
                         lo_m, hi_m = p0["multiplier"], p1["multiplier"]
@@ -345,8 +397,8 @@ def search_failure_boundaries(
                             else:
                                 hi_m = mid_m
                         thresh_m = hi_m if lo_pass else lo_m
-                        fail_load_thresh = format_eng_value(nom_load_val * thresh_m, sig_figs=3)
-                        break
+                        fail_load_thresholds.append(format_eng_value(nom_load_val * thresh_m, sig_figs=3))
+                fail_load_thresh = fail_load_thresholds[0] if fail_load_thresholds else None
 
                 load_pts.sort(key=lambda x: x["value_num"])
                 safe_loads = [p["value_str"] for p in load_pts if p["passed"]]
@@ -359,6 +411,7 @@ def search_failure_boundaries(
                     "passed_all": all(p["passed"] for p in load_pts),
                     "safe_range": [safe_loads[0], safe_loads[-1]] if safe_loads else None,
                     "failure_threshold_value": fail_load_thresh,
+                    "failure_thresholds": fail_load_thresholds,
                     "worst_point": worst_load,
                     "worst_rel_impact": round(rel_ld, 5),
                     "most_affected_metric": mk_ld,
@@ -382,7 +435,7 @@ def search_failure_boundaries(
                     passives.append((comp.name, comp.kind, nom_v, tol_map[comp.kind], comp.nodes))
             except ValueError:
                 continue
-        elif comp.kind in ("X", "D", "Q"):
+        elif comp.kind in ("X", "D", "Q", "M"):
             actives.append((comp.name, comp.kind, comp.value.split()[-1], comp.nodes))
 
     primary_spec_key = next(iter(spec_bounds.keys()), None)
@@ -404,12 +457,17 @@ def search_failure_boundaries(
         viol_p = _spec_violation_score(mp, spec_bounds)
         viol_m = _spec_violation_score(mm, spec_bounds)
 
-        # Signed direction that pushes primary_spec_key UP vs DOWN (for dual-sided worst-case corners!)
+        # Signed direction per spec metric (enables true multi-metric worst-case corners!)
+        dir_by_metric: dict[str, tuple[str, str]] = {}
+        for sk in (list(spec_bounds.keys()) or [key_p]):
+            vp_v = mp.get(sk) if isinstance(mp.get(sk), (int, float)) else 0.0
+            vm_v = mm.get(sk) if isinstance(mm.get(sk), (int, float)) else 0.0
+            hd = "+" if vp_v >= vm_v else "-"
+            ld = "-" if hd == "+" else "+"
+            dir_by_metric[sk] = (hd, ld)
+
         k_ref = primary_spec_key or key_p
-        vp_val = mp.get(k_ref) if isinstance(mp.get(k_ref), (int, float)) else 0.0
-        vm_val = mm.get(k_ref) if isinstance(mm.get(k_ref), (int, float)) else 0.0
-        high_dir = "+" if vp_val >= vm_val else "-"
-        low_dir = "-" if high_dir == "+" else "+"
+        high_dir, low_dir = dir_by_metric.get(k_ref, ("+", "-"))
 
         worst_dir = "+" if (viol_p, rel_p) >= (viol_m, rel_m) else "-"
         worst_rel = max(rel_p, rel_m)
@@ -424,6 +482,7 @@ def search_failure_boundaries(
             "nodes": nodes,
             "high_direction": high_dir,
             "low_direction": low_dir,
+            "dir_by_metric": dir_by_metric,
             "worst_direction": worst_dir,
             "worst_value": plus_str if worst_dir == "+" else minus_str,
             "max_rel_impact": round(worst_rel, 5),
@@ -468,46 +527,89 @@ def search_failure_boundaries(
             }
         )
 
-    # Dual-Sided Worst-Case Corners (Upper-Bound Corner + Lower-Bound Corner) across tolerance scales!
+    # Multi-metric Dual-Sided Worst-Case Corners across tolerance scales!
+    spec_metric_keys = list(spec_bounds.keys()) or ([primary_spec_key] if primary_spec_key else [])
     tol_scales = [0.5, 1.0, 1.5, 2.0]
     corner_points: list[dict[str, Any]] = []
     wc_1x_high: dict[str, Any] = {}
     wc_1x_low: dict[str, Any] = {}
+    corners_by_metric_1x: dict[str, Any] = {}
 
     for scale in tol_scales:
-        upd_high: dict[str, str] = {}
-        upd_low: dict[str, str] = {}
-        for item, oat in zip(passives, oat_results):
-            name, _k, nom_v, tol, _nodes = item
-            sh = 1.0 if oat["high_direction"] == "+" else -1.0
-            sl = 1.0 if oat["low_direction"] == "+" else -1.0
-            upd_high[name] = format_eng_value(nom_v * max(0.1, 1.0 + sh * tol * scale), sig_figs=4)
-            upd_low[name] = format_eng_value(nom_v * max(0.1, 1.0 + sl * tol * scale), sig_figs=4)
+        scale_all_pass = True
+        scale_high: dict[str, Any] = {}
+        scale_low: dict[str, Any] = {}
+        for m_idx, mk in enumerate(spec_metric_keys or ["default"]):
+            upd_high: dict[str, str] = {}
+            upd_low: dict[str, str] = {}
+            for item, oat in zip(passives, oat_results):
+                name, _k, nom_v, tol, _nodes = item
+                hd, ld = (oat.get("dir_by_metric") or {}).get(mk, (oat["high_direction"], oat["low_direction"]))
+                sh = 1.0 if hd == "+" else -1.0
+                sl = 1.0 if ld == "+" else -1.0
+                upd_high[name] = format_eng_value(nom_v * max(0.1, 1.0 + sh * tol * scale), sig_figs=4)
+                upd_low[name] = format_eng_value(nom_v * max(0.1, 1.0 + sl * tol * scale), sig_figs=4)
 
-        net_h, _ = update_netlist_values(netlist, upd_high)
-        net_l, _ = update_netlist_values(netlist, upd_low)
-        sim_h = run_spice_simulation(net_h, dll_override=dll_override, bin_override=bin_override)
-        sim_l = run_spice_simulation(net_l, dll_override=dll_override, bin_override=bin_override)
-        mh = extract_metrics(sim_h, output_node=output_node, input_node=input_node).get("primary", {}) if sim_h.ok else {}
-        ml = extract_metrics(sim_l, output_node=output_node, input_node=input_node).get("primary", {}) if sim_l.ok else {}
-        pass_h, fails_h = _metric_passes_bounds(mh, spec_bounds) if sim_h.ok else (False, ["sim_failed"])
-        pass_l, fails_l = _metric_passes_bounds(ml, spec_bounds) if sim_l.ok else (False, ["sim_failed"])
+            net_h, _ = update_netlist_values(netlist, upd_high)
+            net_l, _ = update_netlist_values(netlist, upd_low)
+            sim_h = run_spice_simulation(net_h, dll_override=dll_override, bin_override=bin_override)
+            sim_l = run_spice_simulation(net_l, dll_override=dll_override, bin_override=bin_override)
+            mh = extract_metrics(sim_h, output_node=output_node, input_node=input_node).get("primary", {}) if sim_h.ok else {}
+            ml = extract_metrics(sim_l, output_node=output_node, input_node=input_node).get("primary", {}) if sim_l.ok else {}
+            pass_h, fails_h = _metric_passes_bounds(mh, spec_bounds) if sim_h.ok else (False, ["sim_failed"])
+            pass_l, fails_l = _metric_passes_bounds(ml, spec_bounds) if sim_l.ok else (False, ["sim_failed"])
+            if not (pass_h and pass_l):
+                scale_all_pass = False
+            h_obj = {"passed": pass_h, "failures": fails_h, "updates": upd_high, "primary": mh}
+            l_obj = {"passed": pass_l, "failures": fails_l, "updates": upd_low, "primary": ml}
+            if m_idx == 0:
+                scale_high, scale_low = h_obj, l_obj
+            if abs(scale - 1.0) < 1e-6:
+                corners_by_metric_1x[mk] = {"high": h_obj, "low": l_obj, "passed": pass_h and pass_l}
 
-        both_pass = pass_h and pass_l
         pt = {
             "tol_scale": scale,
-            "passed": both_pass,
-            "high_corner": {"passed": pass_h, "failures": fails_h, "updates": upd_high, "primary": mh},
-            "low_corner": {"passed": pass_l, "failures": fails_l, "updates": upd_low, "primary": ml},
+            "passed": scale_all_pass,
+            "high_corner": scale_high,
+            "low_corner": scale_low,
         }
         corner_points.append(pt)
         if abs(scale - 1.0) < 1e-6:
-            wc_1x_high = pt["high_corner"]
-            wc_1x_low = pt["low_corner"]
+            wc_1x_high = scale_high
+            wc_1x_low = scale_low
 
-    passed_wc_1x = bool(wc_1x_high.get("passed", True) and wc_1x_low.get("passed", True))
+    passed_wc_1x = all(c["passed"] for c in corners_by_metric_1x.values()) if corners_by_metric_1x else True
     safe_scales = [p["tol_scale"] for p in corner_points if p["passed"]]
     worst_side = wc_1x_high if not wc_1x_high.get("passed", True) else wc_1x_low
+
+    # Input Supply Line Regulation (±10% DC supply voltage check)
+    supply_line: dict[str, Any] = {"found": False, "points": []}
+    dc_sources = [c for c in summary.components if c.kind == "V" and "DC" in c.value.upper() and "AC" not in c.value.upper()]
+    if dc_sources:
+        vsrc = dc_sources[0]
+        m_dc = re.search(r"DC\s+([+-]?\d+(?:\.\d+)?)", vsrc.value, re.IGNORECASE)
+        if m_dc:
+            v_nom = float(m_dc.group(1))
+            s_pts: list[dict[str, Any]] = []
+            for factor in (0.9, 1.0, 1.1):
+                new_v = f"DC {v_nom * factor:.4g}"
+                cand_net = re.sub(
+                    rf"(?im)^({re.escape(vsrc.name)}\s+\S+\s+\S+\s+).*$",
+                    rf"\g<1>{new_v}",
+                    netlist,
+                    count=1,
+                )
+                sim_s = run_spice_simulation(cand_net, dll_override=dll_override, bin_override=bin_override)
+                mp_s = extract_metrics(sim_s, output_node=output_node, input_node=input_node).get("primary", {}) if sim_s.ok else {}
+                ok_s, fail_s = _metric_passes_bounds(mp_s, spec_bounds) if sim_s.ok else (False, ["sim_failed"])
+                s_pts.append({"factor": factor, "voltage_v": round(v_nom * factor, 3), "passed": ok_s, "failures": fail_s, "primary": mp_s})
+            supply_line = {
+                "found": True,
+                "source": vsrc.name,
+                "nominal_v": v_nom,
+                "passed_all": all(p["passed"] for p in s_pts),
+                "points": s_pts,
+            }
 
     tol_result = {
         "tolerances": {"R_pct": r_tol_pct, "C_pct": c_tol_pct, "L_pct": l_tol_pct},
@@ -515,6 +617,7 @@ def search_failure_boundaries(
         "max_safe_tol_scale": max(safe_scales) if safe_scales else 0.0,
         "worst_case_high": wc_1x_high,
         "worst_case_low": wc_1x_low,
+        "corners_by_metric": corners_by_metric_1x,
         "worst_case_updates": worst_side.get("updates", {}),
         "worst_case_metrics": worst_side.get("primary", {}),
         "worst_case_failures": (wc_1x_high.get("failures", []) + wc_1x_low.get("failures", [])),
@@ -534,6 +637,7 @@ def search_failure_boundaries(
         },
         "temperature": temp_result,
         "load": load_result,
+        "supply_line": supply_line,
         "tolerance": tol_result,
     }
 
@@ -717,15 +821,17 @@ def _plot_boundary_rca_chart(
     if not boundary_result and not rca_result:
         return None
     plt.style.use("dark_background")
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.4), dpi=140)
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(14.5, 4.3), dpi=140)
     fig.patch.set_facecolor("#0f172a")
-    for ax in (ax1, ax2):
+    for ax in (ax1, ax2, ax3):
         ax.set_facecolor("#1e293b")
         ax.grid(True, alpha=0.25, linestyle="--")
 
-    temp_pts = (boundary_result or {}).get("temperature", {}).get("points", [])
     spec_bounds = (boundary_result or {}).get("spec_bounds", {})
     spec_key = next(iter(spec_bounds.keys()), None)
+
+    # Panel 1: Temperature boundary sweep
+    temp_pts = (boundary_result or {}).get("temperature", {}).get("points", [])
     if temp_pts and spec_key:
         xs = [p["temp_c"] for p in temp_pts if isinstance(p["primary"].get(spec_key), (int, float))]
         ys = [p["primary"][spec_key] for p in temp_pts if isinstance(p["primary"].get(spec_key), (int, float))]
@@ -738,22 +844,41 @@ def _plot_boundary_rca_chart(
                 ax1.axhline(rule["max"], color="#f59e0b", linestyle="--", linewidth=1.2, label="Spec Max")
             ax1.set_xlabel("Temperature (°C)", color="#e2e8f0")
             ax1.set_ylabel(spec_key, color="#e2e8f0")
-            ax1.set_title("Temperature Boundary Sweep", color="#f8fafc", fontsize=11)
-            ax1.legend(loc="best", facecolor="#0f172a", edgecolor="#334155")
+            ax1.set_title("Temperature Boundary", color="#f8fafc", fontsize=10.5)
+            ax1.legend(loc="best", facecolor="#0f172a", edgecolor="#334155", fontsize=8)
     else:
-        ax1.text(0.5, 0.5, "No Temperature Sweep Data", ha="center", va="center", color="#94a3b8")
+        ax1.text(0.5, 0.5, "No Temp Sweep", ha="center", va="center", color="#94a3b8")
 
+    # Panel 2: Load boundary sweep
+    load_block = (boundary_result or {}).get("load", {})
+    load_pts = load_block.get("points", [])
+    if load_block.get("found") and load_pts and spec_key:
+        lx = [p["value_num"] for p in load_pts if isinstance(p["primary"].get(spec_key), (int, float))]
+        ly = [p["primary"][spec_key] for p in load_pts if isinstance(p["primary"].get(spec_key), (int, float))]
+        if lx:
+            ax2.semilogx(lx, ly, marker="s", color="#34d399", linewidth=2.0, label=spec_key)
+            rule = spec_bounds[spec_key]
+            if rule.get("min") is not None:
+                ax2.axhline(rule["min"], color="#ef4444", linestyle="--", linewidth=1.2)
+            if rule.get("max") is not None:
+                ax2.axhline(rule["max"], color="#f59e0b", linestyle="--", linewidth=1.2)
+            ax2.set_xlabel(f"{load_block.get('component', 'Rload')} (Ω)", color="#e2e8f0")
+            ax2.set_title("Load Boundary", color="#f8fafc", fontsize=10.5)
+    else:
+        ax2.text(0.5, 0.5, "No Load Sweep", ha="center", va="center", color="#94a3b8")
+
+    # Panel 3: Root-Cause Component Contribution %
     rc_comps = (rca_result or {}).get("root_cause_components", [])[:6]
     if rc_comps:
         labels = [f"{c['designator']} ({c['value']})" for c in rc_comps][::-1]
         vals = [c["contribution_pct"] for c in rc_comps][::-1]
         colors = ["#38bdf8" if v < 40 else "#f59e0b" if v < 65 else "#ef4444" for v in vals]
-        ax2.barh(labels, vals, color=colors)
-        ax2.set_xlabel("Deviation Contribution (%)", color="#e2e8f0")
-        ax2.set_title("Root-Cause Component Ranking", color="#f8fafc", fontsize=11)
-        ax2.set_xlim(0, max(100.0, max(vals) * 1.15))
+        ax3.barh(labels, vals, color=colors)
+        ax3.set_xlabel("Contribution (%)", color="#e2e8f0")
+        ax3.set_title("Root-Cause Ranking", color="#f8fafc", fontsize=10.5)
+        ax3.set_xlim(0, max(100.0, max(vals) * 1.15))
     else:
-        ax2.text(0.5, 0.5, "No RCA Ranking Data", ha="center", va="center", color="#94a3b8")
+        ax3.text(0.5, 0.5, "No RCA Ranking", ha="center", va="center", color="#94a3b8")
 
     fig.tight_layout()
     save_path.parent.mkdir(parents=True, exist_ok=True)

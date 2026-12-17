@@ -7,6 +7,8 @@ import io
 import re
 from typing import Any
 
+from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
+from spicepilot.spice.lceda_topology import clean_eda_value
 from spicepilot.spice.parser import (
     nearest_e_series,
     parse_eng_value,
@@ -69,16 +71,20 @@ def sanitize_eda_netlist(
         if low.startswith((".ac ", ".tran ", ".dc ", ".op")):
             has_analysis = True
 
-        # Normalize standalone GND / AGND / DGND node tokens on component lines
+        # Normalize standalone GND / AGND / DGND node tokens and EDA values on component lines
         if stripped and not stripped.startswith(("*", ".")):
             tokens = stripped.split()
             if len(tokens) >= 4:
+                ref_u = tokens[0].upper()
+                kind = ref_u[0]
                 new_tokens = [tokens[0]]
-                # Node slots depend on component type; for 2-pin/3-pin/4-pin replace GND tokens safely
-                for tok in tokens[1:]:
+                for idx_t, tok in enumerate(tokens[1:], start=1):
                     if tok.upper() in ("GND", "AGND", "DGND", "VSS_GND"):
                         new_tokens.append("0")
                         gnd_replaced = True
+                    elif idx_t == 3 and kind in ("R", "C", "L"):
+                        cleaned_v = clean_eda_value(tok, kind=kind)
+                        new_tokens.append(cleaned_v)
                     else:
                         new_tokens.append(tok)
                 cleaned_lines.append(" ".join(new_tokens))
@@ -184,6 +190,7 @@ def generate_bom_diff(
             except ValueError:
                 pass
 
+        lcsc_info = match_lcsc_basic_part(kind, std_match["spice_notation"] if std_match else v1) if v1 != "-" else {}
         rows.append(
             {
                 "designator": ref,
@@ -195,27 +202,31 @@ def generate_bom_diff(
                 "delta_pct": delta_pct,
                 "recommended_e_series": std_match["spice_notation"] if std_match else v1,
                 "e_series_error_pct": std_match["relative_error_pct"] if std_match else None,
-                "procurement_note": _recommend_package_spec(
-                    kind, std_match["spice_notation"] if std_match else v1, series
-                ),
+                "lcsc_part": lcsc_info.get("lcsc_part", ""),
+                "basic_library": bool(lcsc_info.get("basic_library", False)),
+                "extended_fee_saved_cny": float(lcsc_info.get("extended_fee_saved_cny", 0.0)),
+                "procurement_note": lcsc_info.get("description")
+                or _recommend_package_spec(kind, std_match["spice_notation"] if std_match else v1, series),
             }
         )
 
     changed_rows = [r for r in rows if r["changed"]]
+    total_fee_saved = round(sum(r["extended_fee_saved_cny"] for r in rows if r["basic_library"]), 2)
 
     # Build Markdown table
     md_lines = [
-        f"## BOM 工程变更单 (ECO · 标准系列 {series})",
+        f"## BOM 工程变更单 (ECO · 标准系列 {series} · 嘉立创 SMT 基础库关联)",
         "",
-        "| 位号 | 类型 | 状态 | 原参数 | 优化后参数 | 变化幅度 | 推荐标准件 | 建议采购规格 |",
-        "|------|------|------|--------|------------|----------|------------|--------------|",
+        "| 位号 | 类型 | 状态 | 原参数 | 优化后参数 | 变化幅度 | 推荐标准件 | 立创编号 (基础库) | 建议采购规格 |",
+        "|------|------|------|--------|------------|----------|------------|-------------------|--------------|",
     ]
     for r in rows:
         delta_s = f"{r['delta_pct']:+.1f}%" if r["delta_pct"] is not None else "-"
         badge = "**已修改**" if r["status"] == "MODIFIED" else r["status"]
+        lcsc_cell = f"`{r['lcsc_part']}` (基础库)" if r["basic_library"] and r["lcsc_part"] else (f"`{r['lcsc_part']}`" if r["lcsc_part"] else "-")
         md_lines.append(
             f"| {r['designator']} | {r['kind']} | {badge} | `{r['old_value']}` | `{r['new_value']}` | "
-            f"{delta_s} | `{r['recommended_e_series']}` | {r['procurement_note']} |"
+            f"{delta_s} | `{r['recommended_e_series']}` | {lcsc_cell} | {r['procurement_note']} |"
         )
     markdown = "\n".join(md_lines) + "\n"
 
@@ -231,6 +242,8 @@ def generate_bom_diff(
             "new_value",
             "delta_pct",
             "recommended_e_series",
+            "lcsc_part",
+            "basic_library",
             "procurement_note",
         ],
     )
@@ -243,6 +256,7 @@ def generate_bom_diff(
         "series": series,
         "total_components": len(rows),
         "modified_count": len(changed_rows),
+        "estimated_extended_fee_saved_cny": total_fee_saved,
         "rows": rows,
         "changed_rows": changed_rows,
         "markdown": markdown,

@@ -376,6 +376,7 @@ def optimize_circuit_parameters(
     input_node: str | None = None,
     snap_e_series: str = "E24",
     max_evals: int = 35,
+    prefer_lcsc_basic: bool = False,
     dll_override: str = "",
     bin_override: str = "",
 ) -> dict[str, Any]:
@@ -536,29 +537,53 @@ def optimize_circuit_parameters(
                     if c not in combos:
                         combos.append(c)
 
-        def _eval_discrete(upd: dict[str, str]) -> tuple[float, dict[str, str], str, SimulationResult, dict[str, Any]]:
+        def _eval_discrete(upd: dict[str, str]) -> tuple[float, float, dict[str, str], str, SimulationResult, dict[str, Any]]:
             c_net, _ = update_netlist_values(netlist, updates=upd)
             sim = run_spice_simulation(c_net, dll_override=dll_override, bin_override=bin_override)
             if not sim.ok:
-                return 1e6, upd, c_net, sim, {}
+                return 1e6, 1e6, upd, c_net, sim, {}
             m = extract_metrics(sim, output_node=output_node, input_node=input_node)
-            loss_v = _compute_loss(m.get("primary", {}))
-            return loss_v, upd, c_net, sim, m
+            raw_loss = _compute_loss(m.get("primary", {}))
+            rank_loss = raw_loss
+            if prefer_lcsc_basic:
+                from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
+
+                non_basic_cnt = 0
+                for p_name, p_val in upd.items():
+                    kind = p_name[0].upper()
+                    if kind in ("R", "C", "L"):
+                        lm = match_lcsc_basic_part(kind, p_val)
+                        if not lm.get("basic_library"):
+                            non_basic_cnt += 1
+                # Small cost penalty for extended-library parts (prefers 0-fee SMT basic parts when loss is close!)
+                rank_loss = raw_loss + non_basic_cnt * 0.35
+            return rank_loss, raw_loss, upd, c_net, sim, m
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             disc_results = list(pool.map(_eval_discrete, combos))
         discrete_evals = len(disc_results)
         best_disc = min(disc_results, key=lambda r: r[0])
-        chosen_updates = best_disc[1]
+        chosen_updates = best_disc[2]
         final_netlist, final_changes = update_netlist_values(netlist, updates=chosen_updates)
-        final_sim = best_disc[3]
-        final_metrics = best_disc[4]
-        final_loss = best_disc[0]
+        final_sim = best_disc[4]
+        final_metrics = best_disc[5]
+        final_loss = best_disc[1]
     else:
         final_netlist, final_changes = update_netlist_values(netlist, updates=chosen_updates)
         final_sim = run_spice_simulation(final_netlist, dll_override=dll_override, bin_override=bin_override)
         final_metrics = extract_metrics(final_sim, output_node=output_node, input_node=input_node)
         final_loss = _compute_loss(final_metrics.get("primary", {})) if final_sim.ok else 1e5
+
+    from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
+
+    lcsc_recs: list[dict[str, Any]] = []
+    fee_saved = 0.0
+    for ch in final_changes:
+        if "target" in ch and "new" in ch:
+            k = str(ch["target"])[0].upper()
+            lm = match_lcsc_basic_part(k, str(ch["new"]))
+            lcsc_recs.append({"designator": ch["target"], "value": ch["new"], **lm})
+            fee_saved += float(lm.get("extended_fee_saved_cny", 0.0))
 
     final_chart = extract_chart_series(final_sim, output_node=output_node, input_node=input_node) if final_sim.ok else {}
 
@@ -568,6 +593,9 @@ def optimize_circuit_parameters(
         "continuous_evaluations": len(history),
         "discrete_neighborhood_evaluations": discrete_evals,
         "snap_e_series": snap_arg or "none",
+        "prefer_lcsc_basic": prefer_lcsc_basic,
+        "lcsc_recommendations": lcsc_recs,
+        "estimated_extended_fee_saved_cny": round(fee_saved, 2),
         "baseline_loss": round(_compute_loss(base_metrics.get("primary", {})), 5),
         "final_loss": round(final_loss, 5),
         "baseline_metrics": base_metrics.get("primary", {}),
