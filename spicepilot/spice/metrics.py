@@ -160,15 +160,37 @@ def _extract_tran_metrics(
     if np.sum(steady_mask) < 5:
         steady_mask = np.ones_like(t, dtype=bool)
 
+    t_steady = t[steady_mask]
     v_steady = v[steady_mask]
-    v_mean = float(np.mean(v_steady))
+    _trapz = getattr(np, "trapezoid", None) or np.trapz
+    dt_steady = float(t_steady[-1] - t_steady[0]) if len(t_steady) >= 2 else 0.0
+    if dt_steady > 1e-18:
+        v_mean = float(_trapz(v_steady, t_steady) / dt_steady)
+        v_rms = float(np.sqrt(max(0.0, float(_trapz(v_steady**2, t_steady)) / dt_steady)))
+    else:
+        v_mean = float(np.mean(v_steady))
+        v_rms = float(np.sqrt(np.mean(v_steady**2)))
+
     v_min_ss = float(np.min(v_steady))
     v_max_ss = float(np.max(v_steady))
     ripple_vpp = float(v_max_ss - v_min_ss)
     ripple_pct = float((ripple_vpp / abs(v_mean)) * 100.0) if abs(v_mean) > 1e-9 else 0.0
 
     v_peak = float(np.max(v))
-    v_valley = float(np.min(v))
+    # Compute undershoot strictly AFTER initial startup rise (so t=0 uic startup from 0V isn't counted as 100% undershoot!)
+    if v_mean > 0 and v[0] < 0.5 * v_mean:
+        reached_90 = np.where(v >= 0.9 * v_mean)[0]
+        if len(reached_90) > 0:
+            v_post_startup = v[reached_90[0] :]
+        else:
+            v_post_startup = v_steady
+    elif v_mean < 0 and v[0] > 0.5 * v_mean:
+        reached_90 = np.where(v <= 0.9 * v_mean)[0]
+        v_post_startup = v[reached_90[0] :] if len(reached_90) > 0 else v_steady
+    else:
+        v_post_startup = v
+
+    v_valley = float(np.min(v_post_startup))
     overshoot_pct = (
         float(((v_peak - v_mean) / abs(v_mean)) * 100.0)
         if abs(v_mean) > 1e-9 and v_peak > v_mean
@@ -197,9 +219,6 @@ def _extract_tran_metrics(
             settling_time_s = float(t[outside[-1]])
         elif len(outside) == 0:
             settling_time_s = 0.0
-
-    # Vrms over steady-state window
-    v_rms = float(np.sqrt(np.mean(v_steady**2)))
 
     return {
         "analysis": "tran",

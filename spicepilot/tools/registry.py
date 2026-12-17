@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,13 @@ from spicepilot.spice.analysis import (
     run_parameter_sweep,
 )
 from spicepilot.spice.backend import SimulationResult, run_spice_simulation
+from spicepilot.spice.boundary_rca import (
+    localize_root_cause,
+    search_failure_boundaries,
+)
 from spicepilot.spice.eda_bridge import generate_bom_diff
 from spicepilot.spice.metrics import extract_metrics
+from spicepilot.spice.model_library import resolve_and_complete_models
 from spicepilot.spice.parser import (
     nearest_e_series,
     parse_eng_value,
@@ -344,6 +350,69 @@ def build_tool_definitions() -> list[ToolDefinition]:
                 "required": [],
             },
         ),
+        ToolDefinition(
+            name="complete_models",
+            description=(
+                "Scan the current SPICE netlist for missing active device models (Op-Amps, Diodes, BJTs, "
+                "MOSFETs, Switches, LDOs), auto-inject verified ngspice models, update the working netlist, "
+                "and report any unresolved models."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "allow_generic_fallback": {
+                        "type": "boolean",
+                        "description": "Whether to substitute generic macro-models for unknown ICs (default false).",
+                    },
+                    "custom_lib_text": {
+                        "type": "string",
+                        "description": "Optional custom .model/.subckt SPICE library text to append.",
+                    },
+                    "ignored_designators": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional designators to comment out if unresolved.",
+                    },
+                },
+                "required": [],
+            },
+        ),
+        ToolDefinition(
+            name="analyze_boundaries_and_rca",
+            description=(
+                "Search extreme temperature (-40~125°C), load (Rload), and dual-sided worst-case tolerance "
+                "boundaries on the current working netlist, and localize root-cause components & network nodes "
+                "with separated temperature, load, and tolerance attribution."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "spec_bounds": {
+                        "type": "object",
+                        "description": "Pass/fail design spec bounds, e.g. {'f_3db_hz': {'min': 920, 'max': 1080}}.",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "min": {"type": "number"},
+                                "max": {"type": "number"},
+                            },
+                        },
+                    },
+                    "output_node": {
+                        "type": "string",
+                        "description": "Target output node name (default 'out').",
+                    },
+                    "input_node": {
+                        "type": "string",
+                        "description": "Optional input reference node.",
+                    },
+                    "r_tol_pct": {"type": "number", "description": "Resistor tolerance % (default 5.0)."},
+                    "c_tol_pct": {"type": "number", "description": "Capacitor tolerance % (default 10.0)."},
+                    "l_tol_pct": {"type": "number", "description": "Inductor tolerance % (default 10.0)."},
+                },
+                "required": ["spec_bounds"],
+            },
+        ),
     ]
 
 
@@ -441,7 +510,8 @@ class SpiceToolRuntime:
                 plot_file: str | None = None
                 if self.output_dir and sim.ok:
                     baseline = self.sim_results[0] if self.sim_results else None
-                    png_path = self.output_dir / f"iter_{iter_idx:02d}_{note}.png"
+                    safe_note = re.sub(r"[^A-Za-z0-9_\-]", "_", str(note)).strip("_")[:40] or "sim"
+                    png_path = self.output_dir / f"iter_{iter_idx:02d}_{safe_note}.png"
                     saved = plot_simulation(
                         sim,
                         save_path=png_path,
@@ -614,6 +684,64 @@ class SpiceToolRuntime:
                     "modified_count": res["modified_count"],
                     "changed_rows": res["changed_rows"],
                     "markdown": res["markdown"],
+                }
+
+            if tool_name == "complete_models":
+                if not self.current_netlist.strip():
+                    return {"ok": False, "error": "No working netlist loaded."}
+                res = resolve_and_complete_models(
+                    self.current_netlist,
+                    allow_generic_fallback=bool(arguments.get("allow_generic_fallback", False)),
+                    custom_lib_text=str(arguments.get("custom_lib_text") or ""),
+                    ignored_designators=arguments.get("ignored_designators"),
+                )
+                if res.get("completed_netlist"):
+                    self.current_netlist = res["completed_netlist"]
+                return {
+                    "ok": res["ok"],
+                    "models_present": res["models_present"],
+                    "models_injected": res["models_injected"],
+                    "models_unresolved": res["models_unresolved"],
+                    "notes": res["notes"],
+                }
+
+            if tool_name == "analyze_boundaries_and_rca":
+                if not self.current_netlist.strip():
+                    return {"ok": False, "error": "No working netlist loaded."}
+                spec_bounds = arguments.get("spec_bounds") or {}
+                output_node = arguments.get("output_node") or self.last_output_node or "out"
+                input_node = arguments.get("input_node") or self.last_input_node
+                bounds = search_failure_boundaries(
+                    netlist=self.current_netlist,
+                    spec_bounds=spec_bounds,
+                    output_node=output_node,
+                    input_node=input_node,
+                    r_tol_pct=float(arguments.get("r_tol_pct", 5.0)),
+                    c_tol_pct=float(arguments.get("c_tol_pct", 10.0)),
+                    l_tol_pct=float(arguments.get("l_tol_pct", 10.0)),
+                    dll_override=self.dll_override,
+                    bin_override=self.bin_override,
+                )
+                if not bounds.get("ok"):
+                    return bounds
+                rca = localize_root_cause(
+                    netlist=self.current_netlist,
+                    boundary_result=bounds,
+                    spec_bounds=spec_bounds,
+                )
+                return {
+                    "ok": True,
+                    "nominal": bounds["nominal"],
+                    "temperature": {k: v for k, v in bounds["temperature"].items() if k != "points"},
+                    "load": {k: v for k, v in bounds["load"].items() if k != "points"},
+                    "tolerance": {
+                        k: v for k, v in bounds["tolerance"].items() if k not in ("oat_results", "corner_points")
+                    },
+                    "rca_summary": rca["summary_zh"],
+                    "root_cause_components": rca["root_cause_components"][:5],
+                    "critical_nodes": rca["critical_nodes"][:4],
+                    "temperature_attribution": rca.get("temperature_attribution", []),
+                    "load_attribution": rca.get("load_attribution", {}),
                 }
 
             return {"ok": False, "error": f"Unknown tool: {tool_name}"}

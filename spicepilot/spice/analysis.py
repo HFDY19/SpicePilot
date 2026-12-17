@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,9 @@ from scipy.optimize import minimize
 from spicepilot.spice.backend import SimulationResult, run_spice_simulation
 from spicepilot.spice.metrics import extract_metrics
 from spicepilot.spice.parser import (
+    E12_SERIES,
+    E24_SERIES,
+    E96_SERIES,
     format_eng_value,
     nearest_e_series,
     parse_eng_value,
@@ -480,19 +484,89 @@ def optimize_circuit_parameters(
         options={"maxfev": max(8, min(int(max_evals), 80)), "xatol": 0.015, "fatol": 0.01},
     )
 
-    # Apply best updates, optionally snap to E-series, and run final verification
+    # Apply best updates; if E-series snapping is enabled, run discrete neighborhood combinatorial search!
     snap_arg = None if snap_e_series in ("", "none", None) else snap_e_series
-    final_netlist, final_changes = update_netlist_values(
-        netlist, updates=best_state["updates"], snap_e_series=snap_arg
-    )
-    final_sim = run_spice_simulation(final_netlist, dll_override=dll_override, bin_override=bin_override)
-    final_metrics = extract_metrics(final_sim, output_node=output_node, input_node=input_node)
+    discrete_evals = 0
+
+    def _e_neighbors(val_num: float, series_name: str, lo: float, hi: float, radius: int = 1) -> list[str]:
+        table = {"E12": E12_SERIES, "E24": E24_SERIES, "E96": E96_SERIES}.get(series_name.upper(), E24_SERIES)
+        exp = math.floor(math.log10(max(val_num, 1e-18)))
+        ladder: list[float] = []
+        for dec in (exp - 1, exp, exp + 1):
+            sc = 10.0**dec
+            for m_val in table:
+                ladder.append(m_val * sc)
+        ladder.sort()
+        idx_best = min(range(len(ladder)), key=lambda i: abs(math.log(ladder[i] / max(val_num, 1e-18))))
+        cands: list[str] = []
+        for offset in range(-radius, radius + 1):
+            j = idx_best + offset
+            if 0 <= j < len(ladder):
+                v = ladder[j]
+                if lo * 0.9 <= v <= hi * 1.1:
+                    s_val = format_eng_value(v, sig_figs=3)
+                    if s_val not in cands:
+                        cands.append(s_val)
+        return cands or [format_eng_value(ladder[idx_best], sig_figs=3)]
+
+    chosen_updates = dict(best_state["updates"])
+    if snap_arg:
+        neighbor_lists: list[tuple[str, list[str]]] = []
+        for sp in specs:
+            try:
+                opt_v = parse_eng_value(best_state["updates"][sp["name"]])
+                neighbor_lists.append((sp["name"], _e_neighbors(opt_v, snap_arg, sp["min"], sp["max"], radius=1)))
+            except ValueError:
+                neighbor_lists.append((sp["name"], [best_state["updates"][sp["name"]]]))
+
+        # Evaluate Cartesian neighborhood for <= 3 params (at most 27 combos), else coordinate descent
+        combos: list[dict[str, str]] = []
+        if len(neighbor_lists) <= 3:
+            names_k = [x[0] for x in neighbor_lists]
+            for prod in itertools.product(*(x[1] for x in neighbor_lists)):
+                combos.append(dict(zip(names_k, prod)))
+        else:
+            # Start from nearest snapped values, then perturb 1 param at a time
+            base_snap = {n: vals[len(vals) // 2] for n, vals in neighbor_lists}
+            combos.append(base_snap)
+            for n, vals in neighbor_lists:
+                for v in vals:
+                    c = dict(base_snap)
+                    c[n] = v
+                    if c not in combos:
+                        combos.append(c)
+
+        def _eval_discrete(upd: dict[str, str]) -> tuple[float, dict[str, str], str, SimulationResult, dict[str, Any]]:
+            c_net, _ = update_netlist_values(netlist, updates=upd)
+            sim = run_spice_simulation(c_net, dll_override=dll_override, bin_override=bin_override)
+            if not sim.ok:
+                return 1e6, upd, c_net, sim, {}
+            m = extract_metrics(sim, output_node=output_node, input_node=input_node)
+            loss_v = _compute_loss(m.get("primary", {}))
+            return loss_v, upd, c_net, sim, m
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            disc_results = list(pool.map(_eval_discrete, combos))
+        discrete_evals = len(disc_results)
+        best_disc = min(disc_results, key=lambda r: r[0])
+        chosen_updates = best_disc[1]
+        final_netlist, final_changes = update_netlist_values(netlist, updates=chosen_updates)
+        final_sim = best_disc[3]
+        final_metrics = best_disc[4]
+        final_loss = best_disc[0]
+    else:
+        final_netlist, final_changes = update_netlist_values(netlist, updates=chosen_updates)
+        final_sim = run_spice_simulation(final_netlist, dll_override=dll_override, bin_override=bin_override)
+        final_metrics = extract_metrics(final_sim, output_node=output_node, input_node=input_node)
+        final_loss = _compute_loss(final_metrics.get("primary", {})) if final_sim.ok else 1e5
+
     final_chart = extract_chart_series(final_sim, output_node=output_node, input_node=input_node) if final_sim.ok else {}
 
-    final_loss = _compute_loss(final_metrics.get("primary", {})) if final_sim.ok else 1e5
     return {
         "ok": bool(final_sim.ok),
-        "evaluations": len(history),
+        "evaluations": len(history) + discrete_evals,
+        "continuous_evaluations": len(history),
+        "discrete_neighborhood_evaluations": discrete_evals,
         "snap_e_series": snap_arg or "none",
         "baseline_loss": round(_compute_loss(base_metrics.get("primary", {})), 5),
         "final_loss": round(final_loss, 5),

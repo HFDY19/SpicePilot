@@ -122,17 +122,33 @@ def _recommend_package_spec(kind: str, spice_val: str, series: str) -> str:
     return f"{kind} {spice_val}"
 
 
+_VIRTUAL_SPICE_KINDS = {"V", "I", "E", "G", "F", "H", "B", "S"}
+
+
 def generate_bom_diff(
     initial_netlist: str,
     final_netlist: str,
     series: str = "E24",
+    include_virtual: bool = False,
 ) -> dict[str, Any]:
-    """Generate a structured BOM Engineering Change Order (ECO) diff in JSON, Markdown, and CSV."""
+    """Generate a structured BOM Engineering Change Order (ECO) diff in JSON, Markdown, and CSV.
+
+    By default (`include_virtual=False`), virtual SPICE sources/behavioral helpers (V/I/E/G/F/H/B/S)
+    are filtered out so the BOM only contains physical PCB components.
+    """
     init_sum = parse_netlist(initial_netlist)
     final_sum = parse_netlist(final_netlist)
 
-    init_comps = {c.name.upper(): c for c in init_sum.components}
-    final_comps = {c.name.upper(): c for c in final_sum.components}
+    init_comps = {
+        c.name.upper(): c
+        for c in init_sum.components
+        if include_virtual or c.kind not in _VIRTUAL_SPICE_KINDS
+    }
+    final_comps = {
+        c.name.upper(): c
+        for c in final_sum.components
+        if include_virtual or c.kind not in _VIRTUAL_SPICE_KINDS
+    }
 
     rows: list[dict[str, Any]] = []
     all_keys = list(dict.fromkeys(list(init_comps.keys()) + list(final_comps.keys())))
