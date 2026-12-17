@@ -1,56 +1,50 @@
 ---
 name: spicepilot
-description: Use SpicePilot MCP tools or CLI to validate/sanitize SPICE netlists, run real ngspice AC/Transient/OP simulations, Monte Carlo yield analysis, parameter sweeps, SciPy numerical optimization, E12/E24/E96 snapping, and BOM ECO diff export.
+description: Use SpicePilot LCEDA Pro extension, 16-tool MCP server, or CLI to parse EasyEDA Pro schematic topologies, auto-complete SPICE models, run resident ngspice simulations, search temperature/load/tolerance failure boundaries, localize root-cause components & nodes, and perform closed-loop E24/E96 parameter optimization.
 ---
 
-# SpicePilot Circuit Simulation & Tuning Skill
+# SpicePilot Circuit Simulation, Boundary RCA & Closed-Loop Tuning Skill
 
-Use this skill whenever the user wants to simulate, verify, troubleshoot, analyze yield/sensitivity, import EDA netlists, or automatically optimize an analog or power SPICE circuit.
+Use this skill whenever the user wants to simulate, diagnose failure boundaries, troubleshoot root-cause components/nodes, or automatically tune an analog/power circuit from **嘉立创 EDA 专业版 (LCEDA Pro)** or SPICE netlists.
 
 ## Core Workflow (Strict Physical Closed Loop)
 
-1. **Sanitize & Validate First**: For raw LCEDA Pro / KiCad / LTspice exports, clean with `spice_sanitize_eda_netlist` (MCP) or `spicepilot import-eda`. Then run `spice_validate_netlist` (MCP) or `spicepilot sim` to inspect components, `.param` values, ground reference, and floating nodes.
-2. **Baseline Simulation**: Always run `spice_simulate` on the unmodified netlist first to obtain ground-truth baseline metrics (`f_3db_hz`, `dc_gain_db`, `peaking_db`, `ripple_mv`, `overshoot_pct`, `settling_time_us`).
-3. **Sensitivity & Optimization**:
-   - Use `spice_parameter_sweep` to explore 1D parameter sensitivity before tuning.
-   - Calculate analytical R/C/L values with `spice_match_e_series` (`E12`/`E24`/`E96`), or run numerical Nelder-Mead + ngspice optimization directly via `spice_optimize`.
-4. **Update, Re-Simulate & Verify Yield**: Apply surgical edits via `spice_update_components` and verify with `spice_simulate`. Run `spice_monte_carlo` with passive tolerances (`r_tol_pct`, `c_tol_pct`, `l_tol_pct`) and `spec_bounds_json` to confirm production yield and $C_{pk}$.
-5. **Visual Verification & BOM ECO Report**: Save Bode / transient comparison plots via `save_plot_path` and generate a procurement-ready BOM ECO diff table via `spice_bom_diff`.
+1. **Parse Topology & Complete Models**:
+   - From LCEDA Pro topology JSON: `spice_parse_lceda_topology` (automatically normalizes `1MΩ→1meg`, `4K7`, `100nF 50V`, maps BJT/MOSFET/Diode pins, injects DC rail supplies, and checks models).
+   - From raw SPICE netlist: `spice_sanitize_eda_netlist` + `spice_complete_models` (unrecognized ICs are explicitly reported in `models_unresolved` with ignore / custom `.lib` / generic macro choices — never silently guessed).
+2. **Baseline Simulation**: Always run `spice_simulate` on the unmodified netlist first to obtain ground-truth baseline metrics (`f_3db_hz`, `dc_gain_db`, `peaking_db`, `v_steady_mean_v` via trapezoidal integration, `ripple_mv`, `overshoot_pct`, post-startup `undershoot_pct`).
+3. **Extreme Boundary Search & 3-Axis Root-Cause Localization**:
+   - Run `spice_boundary_rca` to search **extreme temperature (-40~125°C)**, **load (Rload)**, and **dual-sided worst-case tolerance + active device drift** boundaries, returning separated temperature/load/tolerance attributions and LCEDA `highlight_targets` (`primitive_ids` + `nets`).
+4. **Closed-Loop Parameter Fix (E24/E96 Discrete Neighborhood Search)**:
+   - Use `spice_optimize` (SciPy Nelder-Mead + discrete E12/E24/E96 neighborhood combinatorial search) or `spice_update_components` + `spice_match_e_series` + `spice_simulate`.
+5. **Production Yield, BOM ECO & Reproducible Project Package**:
+   - Verify yield/Cpk via `spice_monte_carlo` and sensitivity via `spice_parameter_sweep`.
+   - Generate physical-only BOM diff via `spice_bom_diff` (filters out virtual SPICE sources).
+   - Package full reproducible deliverables (`initial.cir`, `final.cir`, `models.lib`, `waveform_comparison.png`, `boundary_rca_chart.png`, `bom_eco.csv`, `report.md`, `reproduce.py`) via `spice_export_reproducible`.
 
-## MCP Tools Reference
+## MCP Tools Reference (16 Tools)
 
-- `spice_engine_status`: Detect available ngspice backend (LCEDA Pro `ngspice.dll` or CLI).
-- `spice_sanitize_eda_netlist`: Clean LCEDA Pro / KiCad / LTspice netlists (`GND` -> `0`, `µ`/`Ω`, strip `.backanno`, optional `.ac` injection).
-- `spice_validate_netlist`: Static syntax, ground, floating node, and component/param check.
-- `spice_simulate`: Run real ngspice AC/Transient/DC/OP simulation and extract quantitative metrics.
-- `spice_update_components`: Surgically update R/C/L or `.param` values with optional E12/E24/E96 snapping.
-- `spice_match_e_series`: Find nearest standard E12/E24/E96 value and relative error.
-- `spice_monte_carlo`: Run Monte Carlo tolerance & production yield analysis (yield %, stats, $C_{pk}$).
-- `spice_parameter_sweep`: Run 1D parameter sweep (`values_csv` or `start`/`stop`/`steps`) with normalized sensitivities.
-- `spice_optimize`: Run SciPy Nelder-Mead + ngspice multi-objective optimization with E-series snapping.
-- `spice_bom_diff`: Generate structured JSON/Markdown/CSV BOM ECO diff between initial and final netlists.
-- `spice_list_examples` / `spice_load_example`: Inspect and load built-in example circuits.
+- `spice_engine_status` — Detect resident `ngspice.dll` (LCEDA Pro) or `ngspice` CLI
+- `spice_validate_netlist` — Static syntax, ground, floating node & component check
+- `spice_sanitize_eda_netlist` — Clean LCEDA Pro / KiCad / LTspice netlists
+- `spice_parse_lceda_topology` — Parse LCEDA Pro schematic JSON into SPICE netlist
+- `spice_complete_models` — Auto-complete & validate missing SPICE `.model`/`.subckt` definitions
+- `spice_simulate` — Execute AC / Transient / OP physical simulation & extract metrics
+- `spice_update_components` — Update R/C/L or `.param` values with optional E-series snap
+- `spice_match_e_series` — Snap calculated values to nearest E12 / E24 / E96 part
+- `spice_monte_carlo` — Parallel Monte Carlo tolerance yield & Cpk analysis
+- `spice_parameter_sweep` — 1D parameter sweep & normalized sensitivity
+- `spice_optimize` — SciPy + discrete E24/E96 neighborhood numerical optimization
+- `spice_boundary_rca` — Extreme temperature/load/tolerance boundary search + 3-axis RCA
+- `spice_bom_diff` — Physical PCB BOM ECO diff (Markdown + CSV, filters virtual sources)
+- `spice_export_reproducible` — Export full reproducible simulation project folder & `.zip`
+- `spice_list_examples` / `spice_load_example` — Built-in analog/power circuit benchmarks
 
 ## CLI Shortcuts
 
 - Environment check: `spicepilot doctor`
-- Single simulation + plot: `spicepilot sim examples/rc_lowpass.cir --node out --plot out.png`
-- Monte Carlo yield & Cpk analysis:
-  - `spicepilot mc rc_lowpass --node out --trials 20 --r-tol 1 --c-tol 10 --spec "f_3db_hz:900:1100"`
-- 1D Parameter sweep & normalized sensitivity:
-  - `spicepilot sweep rc_lowpass --target R1 --values "1k,2.2k,4.7k,10k" --node out`
-  - `spicepilot sweep rc_lowpass --target R1 --start 1k --stop 100k --steps 6 --node out`
-- SciPy + ngspice numerical optimization:
-  - `spicepilot optimize rc_lowpass --param "R1:500:20k" --target "f_3db_hz=1000" --e-series E24 --max-evals 30 --out final.cir`
-  - `spicepilot optimize rlc_lowpass --param "R1:10:500" --target "f_3db_hz=1000" --max "peaking_db=0.3" --out rlc_opt.cir`
-- EDA netlist sanitizer (LCEDA Pro / KiCad / LTspice):
-  - `spicepilot import-eda raw_export.cir --out cleaned.cir --inject-ac`
-- BOM Engineering Change Order (ECO) diff:
-  - `spicepilot bom examples/rc_lowpass.cir final.cir --series E24 --csv bom_eco.csv`
-- Closed-loop AI tuning (DeepSeek / GPT / Gemini):
-  - `spicepilot agent examples/rc_lowpass.cir --goal "将-3dB截止频率调至1kHz（误差<3%），使用E24标准件" --provider deepseek`
-  - `spicepilot agent examples/opamp_noninv.cir --goal "调至20dB增益并验证带宽" --provider openai`
-  - `spicepilot agent examples/buck_converter.cir --goal "将输出纹波降至30mV以下" --provider gemini`
+- Start LCEDA Pro local bridge (with random anti-CSRF token): `spicepilot bridge --port 18765`
+- Run full LCEDA schematic closed-loop case: `spicepilot lceda case2_lm358_amp_sch`
+- AI closed-loop agent (DeepSeek / GPT / Gemini): `spicepilot agent rc_lowpass --goal "..." --provider deepseek`
 - Multi-model benchmark: `spicepilot benchmark --providers deepseek,openai,gemini`
 - Start MCP Server (stdio): `spicepilot mcp`
-- Start Web Workbench: `spicepilot web`

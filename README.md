@@ -26,14 +26,14 @@ SpicePilot 直接在 **嘉立创 EDA 专业版原理图界面内部** 打通完�
 
 | 挑战目标条目 | 实现模块与机制 | 复现验证命令 / 入口 | 实测验收结果 | 状态 |
 |---|---|---|---|---|
-| **1. 原生接入嘉立创 EDA 专业版** | [lceda-extension/](file:///d:/antigravity%20work/lceda-extension) 原生 `.eext` 插件（`headerMenus` + `eda.sys_IFrame` + `sch_PrimitiveComponent` + `sch_SelectControl`）+ `spicepilot bridge` 本地桥接 | 导入 `lceda-extension/dist/spicepilot-lceda.eext` 并双击 `start_lceda_bridge.bat` | `extension.json` / `dist/index.js` / `iframe/panel.html` 打包通过，零 JS 报错，支持直读/高亮/回写 | ✅ 已完成 |
-| **2. 自动解析嘉立创原理图拓扑** | [lceda_topology.py](file:///d:/antigravity%20work/spicepilot/spice/lceda_topology.py) 支持插件实时 JSON、导出网表 JSON 与 `.epro` 解析，保留 `primitiveId` 与网络映射 | `spicepilot lceda case1_rc_filter_sch` | 3 套嘉立创原理图拓扑 100% 自动转为可运行 SPICE 网表并保留图元 ID | ✅ 已完成 |
-| **3. 自动补全并校验 SPICE 器件模型** | [model_library.py](file:///d:/antigravity%20work/spicepilot/spice/model_library.py) 内置运放/二极管/BJT/MOSFET/LDO 模型库，自动后缀匹配并校验零未解析模型 | `spicepilot lceda case2_lm358_amp_sch` / `case3_buck_filter_sch` | `LM358DR → LM358`、`SS34-E3 → SS34` 自动补全并通过 `ngspice.dll` 仿真 | ✅ 已完成 |
-| **4. 自动构建 AC/瞬态/扫描/蒙特卡洛工况** | [backend.py](file:///d:/antigravity%20work/spicepilot/spice/backend.py)（优先直连嘉立创 `ngspice.dll`）+ [analysis.py](file:///d:/antigravity%20work/spicepilot/spice/analysis.py) | `spicepilot sim` / `mc` / `sweep` | 实测 AC 波特、瞬态纹波、1D 灵敏度 (`-0.998`)、蒙特卡洛良率 (`100%`, `Cpk=1.74`) | ✅ 已完成 |
-| **5. 极限温度/负载/容差边界搜索与根因定位** | [boundary_rca.py](file:///d:/antigravity%20work/spicepilot/spice/boundary_rca.py) 含真实阻容温漂二分搜索、负载扫描、最坏角容差与器件/节点贡献排名 | `spicepilot lceda case1_rc_filter_sch` | RC 滤波精准搜出 **76.9°C** 温度越界阈值，根因定位 `C1 (67.9%)` / `R1 (31.6%)` 与节点 `vout` | ✅ 已完成 |
-| **6. 参数修正闭环验证与多模型接入** | [models/](file:///d:/antigravity%20work/spicepilot/models) + [loop.py](file:///d:/antigravity%20work/spicepilot/agent/loop.py) + SciPy 混合寻优（支持 **DeepSeek / GPT / Gemini**） | `spicepilot agent` / `spicepilot benchmark` / `spicepilot optimize` | 支持 DS/GPT/Gemini 闭环调参与同台评测，且提供免 Key 的 SciPy+E24 物理闭环 | ✅ 已完成 |
-| **7. 交付可复现仿真工程与关键波形** | `export_reproducible_project()` 自动导出独立目录与 `.zip`（含对比波形图、根因图、BOM ECO、独立 `reproduce.py`） | `spicepilot lceda <case>` 或插件内「📦 导出可复现工程」 | 自动产出 9 份完整可复现文件并通过独立脚本复测 | ✅ 已完成 |
-| **8. 生态交付（MCP + Agent Skill + 自动化测试）** | 16 工具 [mcp_server.py](file:///d:/antigravity%20work/spicepilot/mcp_server.py) + [SKILL.md](file:///d:/antigravity%20work/skills/spicepilot/SKILL.md) + `tests/` | `pytest -v` / `spicepilot mcp` | 全部单元测试与真实 `ngspice.dll` 集成测试通过 | ✅ 已完成 |
+| **1. 原生接入嘉立创 EDA 专业版** | [lceda-extension/](lceda-extension/) 原生 `.eext` 插件（`headerMenus` + `eda.sys_IFrame` + `sch_PrimitiveComponent` + `sch_SelectControl`）+ `spicepilot bridge` 本地桥接（含随机启动 Token + Origin 白名单防 CSRF） | 导入 `lceda-extension/dist/spicepilot-lceda.eext` 并双击 `start_lceda_bridge.bat` | `extension.json` / `dist/index.js` / `iframe/panel.html` 打包通过，零 JS 报错，支持直读/高亮/合并属性回写 | ✅ 已完成 |
+| **2. 自动解析嘉立创原理图拓扑** | [lceda_topology.py](spicepilot/spice/lceda_topology.py) 支持插件实时 JSON、导出网表 JSON 与 `.epro` 解析，兼容 `1MΩ→1meg` / `4K7` / `100nF 50V`、引脚名映射及电源轨自动供电 | `spicepilot lceda case1_rc_filter_sch` | 3 套嘉立创原理图拓扑 100% 自动转为可运行 SPICE 网表并保留图元 ID | ✅ 已完成 |
+| **3. 自动补全并校验 SPICE 器件模型** | [model_library.py](spicepilot/spice/model_library.py) 内置运放/二极管/开关/BJT/MOSFET/LDO 模型库，未知 IC 显式列为未解析并提供忽略/外挂 `.lib`/宏模型三选一 | `spicepilot lceda case2_lm358_amp_sch` / `case3_buck_filter_sch` | `LM358DR → LM358`、`SW_BUCK`、`SS34-E3 → SS34` 自动补全并通过真实 `ngspice.dll` 仿真 | ✅ 已完成 |
+| **4. 自动构建 AC/瞬态/扫描/蒙特卡洛工况** | [backend.py](spicepilot/spice/backend.py)（常驻 `ngspice.dll` Worker 池提速 5x+）+ [analysis.py](spicepilot/spice/analysis.py) + [metrics.py](spicepilot/spice/metrics.py)（瞬态梯形积分与启动后下冲） | `spicepilot sim` / `mc` / `sweep` | 实测 AC 波特、瞬态纹波、1D 灵敏度 (`-0.998`)、蒙特卡洛良率 (`100%`, `Cpk=1.74`) | ✅ 已完成 |
+| **5. 极限温度/负载/容差边界搜索与根因定位** | [boundary_rca.py](spicepilot/spice/boundary_rca.py) 含温度/负载/容差三类独立归因、双边最坏角、有源器件扰动与器件/节点贡献排名 | `spicepilot lceda case1_rc_filter_sch` | RC 滤波精准搜出 **76.9°C** 温度越界阈值，温漂/容差分别归因定位至 `C1`/`R1` 与节点 `vout` | ✅ 已完成 |
+| **6. 参数修正闭环验证与多模型接入** | [models/](spicepilot/models/) + [loop.py](spicepilot/agent/loop.py) + 离散 E24/E96 邻域组合寻优（支持 **DeepSeek / GPT / Gemini**） | `spicepilot agent` / `spicepilot benchmark` / `spicepilot optimize` | 支持 DS/GPT/Gemini 闭环调参与同台评测，且提供免 Key 的 SciPy+离散 E24 物理闭环 | ✅ 已完成 |
+| **7. 交付可复现仿真工程与关键波形** | `export_reproducible_project()` 自动导出独立目录与 `.zip`（含修正前后指标表、边界对比表、对比波形图、根因图、纯物理器件 BOM ECO、独立 `reproduce.py`） | `spicepilot lceda <case>` 或插件内「📦 导出可复现工程」 | 自动产出 10 份完整可复现文件并通过独立脚本复测 | ✅ 已完成 |
+| **8. 生态交付（MCP + Agent Skill + 自动化测试）** | 16 工具 [mcp_server.py](spicepilot/mcp_server.py) + [SKILL.md](skills/spicepilot/SKILL.md) + `tests/` | `pytest -v` / `spicepilot mcp` | 全部单元测试与真实 `ngspice.dll` 集成测试通过 | ✅ 已完成 |
 
 ---
 
@@ -136,26 +136,26 @@ spicepilot lceda case2_lm358_amp_sch
   * 基线直流增益实测 `6.02 dB`（2 倍），闭环调优 `Rf / Rg` 至 E24 标准值后增益收敛至 **`20.0 ± 0.4 dB`**，带宽验证接近 `100 kHz`；
   * 根因定位精准指向反馈网络电阻 **`Rf` / `Rg`** 与反馈敏感节点 **`fb` / `vout`**，返回对应嘉立创图元 ID（`e_amp_rf`、`e_amp_rg`）。
 
-### 案例 3：12V→5V Buck 输出滤波级（`case3_buck_filter_sch.json` — SS34 模型补全 + 纹波/极限负载边界排查）
+### 案例 3：12V→5V 异步 Buck 开关电源（`case3_buck_filter_sch.json` — `Vin + SW_BUCK + SS34` 真实续流导通 + 纹波/负载边界排查）
 ```powershell
 spicepilot lceda case3_buck_filter_sch
 ```
 * **预期结果**：
-  * 自动补全肖特基续流二极管 **`SS34-E3 → SS34`** 实测模型；
-  * 基线瞬态仿真稳态电压 `4.987 V`，但输出纹波高达 **`90.1 mV`**（远超 `< 30 mV` 指标）；
-  * 闭环优化 `L1 / C1` 后，稳态电压维持 `~4.95 V` 且纹波压低至 **`< 25 mV`**，并输出极限负载 `Rload` 安全边界与根因定位表。
+  * 自动补全高侧功率开关 **`SW_BUCK`** 与肖特基续流二极管 **`SS34-E3 → SS34`** 实测模型；关断期间开关节点实测压降 `V(sw) ≈ -0.54 V`，确认 `SS34` 真实正向导通续流；
+  * 基线瞬态仿真稳态电压 `~5.11 V`，输出纹波高达 **`~93.8 mV`**（远超 `< 30 mV` 指标）；
+  * 闭环优化 `L1 / C1` 后，稳态电压保持在 `4.75~5.25 V` 且纹波压低至 **`< 25 mV`**，并输出极限负载 `Rload` 安全边界与根因定位表。
 
 ---
 
 ## 六、更多生态形态（MCP Server / CLI / 多模型评测 / 自动化测试）
 
 ### 1. 标准 MCP Server（16 个确定性工具）
-支持在任意 MCP 客户端（Antigravity / Cursor / Claude Desktop）中直接挂载：
+支持在任意 MCP 客户端（Antigravity / Cursor / Claude Desktop）中直接挂载（将 `<project-root>` 替换为本仓库实际路径）：
 ```json
 {
   "mcpServers": {
     "spicepilot": {
-      "command": "d:/antigravity work/.venv/Scripts/python.exe",
+      "command": "<project-root>/.venv/Scripts/python.exe",
       "args": ["-m", "spicepilot.mcp_server"]
     }
   }

@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, AsyncIterator
 
 from dotenv import set_key
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from spicepilot.agent.loop import SpicePilotAgent
@@ -322,13 +324,41 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
         version="0.1.0",
     )
 
+    _ALLOWED_ORIGIN_RE = re.compile(
+        r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|file://.*|app://.*|null|https://(?:pro\.)?(?:lceda\.cn|easyeda\.com))$",
+        re.IGNORECASE,
+    )
+    _TOKEN_PROTECTED_PATHS = {"/api/config/provider", "/api/config/test", "/api/lceda/export-project"}
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origin_regex=_ALLOWED_ORIGIN_RE.pattern,
         allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-SpicePilot-Token"],
     )
+
+    @app.middleware("http")
+    async def bridge_security_middleware(request: Request, call_next: Any) -> Any:
+        origin = request.headers.get("origin")
+        if origin and not _ALLOWED_ORIGIN_RE.match(origin):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": f"Blocked untrusted cross-origin request from Origin: {origin}"},
+            )
+        expected_token = os.getenv("SPICEPILOT_BRIDGE_TOKEN", "").strip()
+        if (
+            expected_token
+            and request.method != "OPTIONS"
+            and request.url.path in _TOKEN_PROTECTED_PATHS
+        ):
+            provided = request.headers.get("x-spicepilot-token", "").strip()
+            if not provided or not secrets.compare_digest(provided, expected_token):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Missing or invalid X-SpicePilot-Token for protected bridge endpoint."},
+                )
+        return await call_next(request)
 
     config: SpicePilotConfig = initial_config or load_config(PROJECT_ROOT / ".env")
     # Ensure relative output_dir anchors consistently under project root

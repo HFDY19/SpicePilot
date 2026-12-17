@@ -454,18 +454,31 @@ def agent(
             elif tname == "update_components":
                 changes = res.get("changes") or []
                 desc = ", ".join(
-                    f"{c.get('name')}: {c.get('old')} -> {c.get('new')}"
+                    f"{c.get('target') or c.get('name')}: {c.get('old')} -> {c.get('new')}"
                     for c in changes
+                    if "old" in c and "new" in c
                 )
                 console.print(f"    [magenta]Updated[/magenta]: {desc or res.get('error', 'no changes')}")
             elif tname == "match_e_series":
                 console.print(
-                    f"    [magenta]E-Series[/magenta]: {res.get('matched_spice', res)}"
+                    f"    [magenta]E-Series[/magenta]: {res.get('spice_notation', res)} "
+                    f"(err={res.get('relative_error_pct')}%)"
                 )
             elif tname == "validate_netlist":
+                comp_cnt = len((res.get("summary") or {}).get("components", []))
                 console.print(
                     f"    [magenta]Validate[/magenta]: valid={res.get('valid')}, "
-                    f"components={len(res.get('components', []))}"
+                    f"components={comp_cnt}, warnings={len(res.get('warnings', []))}"
+                )
+            elif tname == "complete_models":
+                inj = [f"{x['designator']}->{x['resolved_model']}" for x in res.get("models_injected", [])]
+                unres = [x["designator"] for x in res.get("models_unresolved", [])]
+                console.print(
+                    f"    [magenta]Models[/magenta]: injected={inj or 'none'}, unresolved={unres or 'none'}"
+                )
+            elif tname == "analyze_boundaries_and_rca":
+                console.print(
+                    f"    [magenta]Boundary RCA[/magenta]: {res.get('rca_summary', '')}"
                 )
             elif tname == "run_monte_carlo":
                 console.print(
@@ -1076,15 +1089,30 @@ def import_eda(
 def bridge(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind host for LCEDA Pro local bridge."),
     port: int = typer.Option(18765, "--port", "-p", help="Bind port for LCEDA Pro local bridge (default 18765)."),
+    no_token: bool = typer.Option(
+        False,
+        "--no-token",
+        help="Disable random X-SpicePilot-Token auth (still enforces strict Origin allowlist).",
+    ),
 ) -> None:
     """Start the local SpicePilot bridge daemon for the 嘉立创 EDA 专业版 (.eext) extension."""
+    import os
+    import secrets
     import uvicorn
+
+    if not no_token:
+        token = os.getenv("SPICEPILOT_BRIDGE_TOKEN", "").strip() or secrets.token_urlsafe(18)
+        os.environ["SPICEPILOT_BRIDGE_TOKEN"] = token
+    else:
+        os.environ.pop("SPICEPILOT_BRIDGE_TOKEN", None)
+        token = "(已禁用，仅启用 Origin 白名单)"
 
     eng = detect_ngspice_engine()
     console.print(
         Panel(
             f"[bold green]SpicePilot 嘉立创 EDA 本地桥接服务已启动[/bold green]\n"
             f"• 桥接地址: [cyan]http://{host}:{port}[/cyan]\n"
+            f"• 安全 Token: [bold yellow]{token}[/bold yellow]（在插件右上角「模型配置」填入以防本地 CSRF）\n"
             f"• 仿真引擎: [bold]{eng.backend}[/bold] ({eng.source}) -> {eng.path or 'none'}\n"
             f"• 插件安装包: [bold]lceda-extension/dist/spicepilot-lceda.eext[/bold]\n"
             f"• 嘉立创操作: 打开嘉立创 EDA 专业版原理图 → 顶部菜单 [bold cyan]「SpicePilot AI仿真」[/bold cyan]",
