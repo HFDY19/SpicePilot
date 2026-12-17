@@ -24,7 +24,7 @@ LCSC_BASIC_RESISTORS: list[dict[str, Any]] = [
     {"lcsc": "C22975", "val": "2k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.004},
     {"lcsc": "C4190", "val": "2.2k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.004},
     {"lcsc": "C13167", "val": "2.7k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.004},
-    {"lcsc": "C22978", "val": "3k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.004},
+    {"lcsc": "C22976", "val": "3k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.004},
     {"lcsc": "C22978", "val": "3.3k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.004},
     {"lcsc": "C23162", "val": "4.7k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.004},
     {"lcsc": "C23186", "val": "5.1k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.004},
@@ -52,6 +52,14 @@ LCSC_BASIC_RESISTORS: list[dict[str, Any]] = [
     {"lcsc": "C22935", "val": "1meg", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.005},
     {"lcsc": "C22960", "val": "2meg", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.005},
     {"lcsc": "C22967", "val": "10meg", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "price": 0.006},
+    # Higher-power 1206 (0.25W) & 2512 (1.0W) LCSC Basic resistors for SOA power derating upgrades
+    {"lcsc": "C17900", "val": "10", "pkg": "1206", "tol": "1%", "rated_w": 0.25, "price": 0.012},
+    {"lcsc": "C17901", "val": "100", "pkg": "1206", "tol": "1%", "rated_w": 0.25, "price": 0.012},
+    {"lcsc": "C4410", "val": "1k", "pkg": "1206", "tol": "1%", "rated_w": 0.25, "price": 0.012},
+    {"lcsc": "C17936", "val": "4.7k", "pkg": "1206", "tol": "1%", "rated_w": 0.25, "price": 0.012},
+    {"lcsc": "C17902", "val": "10k", "pkg": "1206", "tol": "1%", "rated_w": 0.25, "price": 0.012},
+    {"lcsc": "C25478", "val": "10", "pkg": "2512", "tol": "1%", "rated_w": 1.0, "price": 0.045},
+    {"lcsc": "C25461", "val": "100", "pkg": "2512", "tol": "1%", "rated_w": 1.0, "price": 0.045},
 ]
 
 LCSC_BASIC_CAPACITORS: list[dict[str, Any]] = [
@@ -62,6 +70,9 @@ LCSC_BASIC_CAPACITORS: list[dict[str, Any]] = [
     {"lcsc": "C1589", "val": "2.2n", "pkg": "0603", "dielectric": "C0G", "rated_v": 50.0, "price": 0.011},
     {"lcsc": "C1618", "val": "4.7n", "pkg": "0603", "dielectric": "C0G", "rated_v": 50.0, "price": 0.014},
     {"lcsc": "C57112", "val": "10n", "pkg": "0603", "dielectric": "C0G", "rated_v": 50.0, "price": 0.018},
+    {"lcsc": "C1804", "val": "22n", "pkg": "0805", "dielectric": "C0G", "rated_v": 50.0, "price": 0.032},
+    {"lcsc": "C5378", "val": "47n", "pkg": "0805", "dielectric": "C0G", "rated_v": 50.0, "price": 0.045},
+    {"lcsc": "C30926", "val": "100n", "pkg": "1206", "dielectric": "C0G", "rated_v": 50.0, "price": 0.085},
     {"lcsc": "C1592", "val": "22n", "pkg": "0603", "dielectric": "X7R", "rated_v": 50.0, "price": 0.010},
     {"lcsc": "C1593", "val": "33n", "pkg": "0603", "dielectric": "X7R", "rated_v": 50.0, "price": 0.010},
     {"lcsc": "C1622", "val": "47n", "pkg": "0603", "dielectric": "X7R", "rated_v": 50.0, "price": 0.011},
@@ -69,10 +80,13 @@ LCSC_BASIC_CAPACITORS: list[dict[str, Any]] = [
     {"lcsc": "C21120", "val": "220n", "pkg": "0603", "dielectric": "X7R", "rated_v": 25.0, "price": 0.015},
     {"lcsc": "C1623", "val": "470n", "pkg": "0603", "dielectric": "X7R", "rated_v": 25.0, "price": 0.020},
     {"lcsc": "C15849", "val": "1u", "pkg": "0603", "dielectric": "X7R", "rated_v": 25.0, "price": 0.018},
+    {"lcsc": "C28323", "val": "1u", "pkg": "0805", "dielectric": "X7R", "rated_v": 50.0, "price": 0.035},
     {"lcsc": "C23630", "val": "2.2u", "pkg": "0603", "dielectric": "X5R", "rated_v": 25.0, "price": 0.025},
     {"lcsc": "C19666", "val": "4.7u", "pkg": "0805", "dielectric": "X7R", "rated_v": 25.0, "price": 0.045},
     {"lcsc": "C15850", "val": "10u", "pkg": "0805", "dielectric": "X5R", "rated_v": 25.0, "price": 0.050},
+    {"lcsc": "C13585", "val": "10u", "pkg": "1206", "dielectric": "X7R", "rated_v": 50.0, "price": 0.140},
     {"lcsc": "C45783", "val": "22u", "pkg": "0805", "dielectric": "X5R", "rated_v": 25.0, "price": 0.095},
+    {"lcsc": "C12891", "val": "22u", "pkg": "1206", "dielectric": "X5R", "rated_v": 25.0, "price": 0.120},
     {"lcsc": "C16780", "val": "47u", "pkg": "1206", "dielectric": "X5R", "rated_v": 16.0, "price": 0.180},
     {"lcsc": "C14859", "val": "100u", "pkg": "1210", "dielectric": "X5R", "rated_v": 16.0, "price": 0.350},
 ]
@@ -185,14 +199,27 @@ def match_lcsc_basic_part(
         pool = [c for c in LCSC_BASIC_CAPACITORS if c["rated_v"] >= min_voltage_v] or LCSC_BASIC_CAPACITORS
         if prefer_c0g:
             c0g_pool = [c for c in pool if c["dielectric"] == "C0G"]
-            if c0g_pool:
-                pool = c0g_pool
+            # Only lock to C0G when a C0G part exists reasonably close to target (<= 1.6x); else prefer X7R over X5R
+            close_c0g = [c for c in c0g_pool if abs(math.log(parse_eng_value(c["val"]) / target)) <= math.log(1.6)]
+            if close_c0g:
+                pool = close_c0g
+            else:
+                x7r_pool = [c for c in pool if c["dielectric"] == "X7R"]
+                if x7r_pool:
+                    pool = x7r_pool
     elif k == "L":
         pool = LCSC_BASIC_INDUCTORS
     else:
         return {"found": False, "basic_library": False, "lcsc_part": "", "spice_value": value_str, "extended_fee_saved_cny": 0.0}
 
-    best = min(pool, key=lambda item: abs(math.log(parse_eng_value(item["val"]) / target)))
+    # Tie-break equally close values by preferring smaller standard package when min_power/min_voltage already met
+    best = min(
+        pool,
+        key=lambda item: (
+            round(abs(math.log(parse_eng_value(item["val"]) / target)), 6),
+            item.get("price", 0.0),
+        ),
+    )
     best_num = parse_eng_value(best["val"])
     rel_err = ((best_num - target) / target) * 100.0
     is_exact_basic = abs(rel_err) <= 5.5
@@ -208,6 +235,7 @@ def match_lcsc_basic_part(
         "rated_v": best.get("rated_v"),
         "rated_w": best.get("rated_w"),
         "isat_a": best.get("isat_a"),
+        "dcr": best.get("dcr"),
         "rel_error_pct": round(rel_err, 2),
         "unit_price_cny": best["price"],
         "extended_fee_saved_cny": 20.0 if is_exact_basic else 0.0,

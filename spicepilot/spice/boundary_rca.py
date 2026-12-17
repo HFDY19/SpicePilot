@@ -927,7 +927,13 @@ def export_reproducible_project(
     if model_completion and model_completion.get("model_lib_text"):
         _write("models.lib", model_completion["model_lib_text"])
 
-    bom = generate_bom_diff(initial_netlist, final_netlist, series=e_series, include_virtual=False)
+    bom = generate_bom_diff(
+        initial_netlist,
+        final_netlist,
+        series=e_series,
+        include_virtual=False,
+        rca_result=rca_result,
+    )
     _write("bom_eco.csv", bom["csv"])
     _write("bom_eco.md", bom["markdown"])
 

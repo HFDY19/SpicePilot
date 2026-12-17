@@ -45,15 +45,17 @@ def estimate_trace_parasitics(
 def inject_pcb_parasitics(
     netlist: str,
     trace_specs: list[dict[str, Any]],
+    output_node: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Inject lumped PCB trace R/L/C parasitics onto specified schematic nets for Post-Layout simulation.
 
-    For each target net, splits the first downstream non-source component connection via
-    `R_par` + `L_par` series branch and adds stray `C_par` to GND.
+    Physically separates the upstream driver on `net` from downstream load/shunt branches by inserting
+    `R_pcb` + `L_pcb` in series and attaching stray `C_pcb` at the downstream `split_node`.
     """
     lines = netlist.splitlines()
     injected_info: list[dict[str, Any]] = []
     extra_lines: list[str] = []
+    out_low = (output_node or "").strip().lower()
 
     for idx, spec in enumerate(trace_specs, start=1):
         net = str(spec.get("net") or "").strip().lower()
@@ -68,8 +70,8 @@ def inject_pcb_parasitics(
         mid_r = f"pcb_{net}_r{idx}"
         split_node = f"pcb_{net}_post{idx}"
 
-        # Split the first passive/diode/active branch attached to `net` so trace L/R is in series
-        replaced = False
+        # Collect all top-level components touching `net` with driver vs downstream load classification
+        touching: list[tuple[int, list[str], int, bool]] = []
         in_subckt = False
         for li, line in enumerate(lines):
             s = line.strip()
@@ -85,27 +87,80 @@ def inject_pcb_parasitics(
             if in_subckt or low.startswith("."):
                 continue
             parts = s.split()
-            if len(parts) >= 4 and parts[0][0].upper() in ("R", "C", "L", "D", "X"):
-                # Replace occurrence of `net` in pin slots (tokens 1..2 for 2-pin)
-                pin_end = 3 if parts[0][0].upper() in ("R", "C", "L", "D") else len(parts) - 1
-                for pi in range(1, min(pin_end, len(parts))):
-                    if parts[pi].lower() == net:
-                        parts[pi] = split_node
-                        lines[li] = " ".join(parts)
-                        replaced = True
-                        break
-            if replaced:
-                break
+            if len(parts) < 3:
+                continue
+            kind = parts[0][0].upper()
+            if kind in ("V", "I", "E", "G", "B"):
+                pin_end = 3
+            elif kind in ("R", "C", "L", "D"):
+                pin_end = 3
+            elif kind in ("S", "M"):
+                pin_end = 5
+            elif kind == "Q":
+                pin_end = 4
+            elif kind == "X":
+                pin_end = len(parts) - 1
+            else:
+                continue
 
-        if replaced:
+            pin_slots = [pi for pi in range(1, min(pin_end, len(parts))) if parts[pi].lower() == net]
+            if not pin_slots:
+                continue
+            other_pins = [parts[pi].lower() for pi in range(1, min(pin_end, len(parts))) if pi not in pin_slots]
+            is_shunt_to_gnd = kind in ("R", "C", "D") and ("0" in other_pins or "gnd" in other_pins)
+            is_load_name = parts[0].upper() in ("RLOAD", "RL", "R_LOAD", "ILOAD")
+            is_driver = (
+                kind in ("V", "I", "S", "E", "B")
+                or (kind == "X" and pin_slots[-1] == pin_end - 1)
+                or (not is_shunt_to_gnd and not is_load_name and kind in ("R", "L"))
+            )
+            touching.append((li, parts, pin_slots[0], is_driver))
+
+        # Keep upstream driver(s) on `net`, move downstream/load branches onto `split_node`
+        downstream_indices: list[int] = []
+        if len(touching) >= 2:
+            drivers = [t for t in touching if t[3]]
+            loads = [t for t in touching if not t[3]]
+            if loads:
+                # Move all downstream loads (e.g. C1 + Rload on output net, or D1) onto split_node
+                downstream_indices = [t[0] for t in loads]
+                # If net is a switching/intermediate node (not output_node) driven by V/S/X, also move series L/R downstream
+                if net != out_low and any(t[1][0][0].upper() in ("V", "I", "S", "X") for t in drivers):
+                    for t in drivers:
+                        if t[1][0][0].upper() in ("L", "R"):
+                            downstream_indices.append(t[0])
+            else:
+                # All branches look like series elements: keep first driver on `net`, move remaining downstream
+                downstream_indices = [t[0] for t in touching[1:]]
+
+        moved_refs: list[str] = []
+        for li, parts, _first_pi, _is_drv in touching:
+            if li not in downstream_indices:
+                continue
+            kind = parts[0][0].upper()
+            pin_end = 3 if kind in ("R", "C", "L", "D", "V", "I") else (5 if kind in ("S", "M") else len(parts) - 1)
+            for pi in range(1, min(pin_end, len(parts))):
+                if parts[pi].lower() == net:
+                    parts[pi] = split_node
+            lines[li] = " ".join(parts)
+            moved_refs.append(parts[0])
+
+        if moved_refs:
             extra_lines.append(f"R_pcb_{idx} {net} {mid_r} {est['R_spice']}")
             extra_lines.append(f"L_pcb_{idx} {mid_r} {split_node} {est['L_spice']}")
             extra_lines.append(f"C_pcb_{idx} {split_node} 0 {est['C_spice']}")
-            injected_info.append({"net": net, "injected": True, **est})
+            injected_info.append(
+                {
+                    "net": net,
+                    "post_node": split_node,
+                    "downstream_components": moved_refs,
+                    "injected": True,
+                    **est,
+                }
+            )
         else:
-            # Even if net wasn't split, attach stray shunt capacitance on net
             extra_lines.append(f"C_pcb_{idx} {net} 0 {est['C_spice']}")
-            injected_info.append({"net": net, "injected": True, "mode": "shunt_only", **est})
+            injected_info.append({"net": net, "post_node": net, "injected": True, "mode": "shunt_only", **est})
 
     # Insert parasitic elements right before .end
     while lines and lines[-1].strip().lower() == ".end":
@@ -136,12 +191,19 @@ def compare_pre_post_layout(
     pre_m = extract_metrics(pre_sim, output_node=output_node, input_node=input_node).get("primary", {})
     pre_chart = extract_chart_series(pre_sim, output_node=output_node, input_node=input_node)
 
-    post_net, par_summary = inject_pcb_parasitics(netlist, trace_specs)
+    post_net, par_summary = inject_pcb_parasitics(netlist, trace_specs, output_node=output_node)
+    # If the output_node itself was split by a PCB trace, measure the load end (post_node) of the trace!
+    effective_post_out = output_node
+    for info in par_summary:
+        if str(info.get("net", "")).lower() == output_node.strip().lower() and info.get("post_node"):
+            effective_post_out = str(info["post_node"])
+            break
+
     post_sim = run_spice_simulation(post_net, dll_override=dll_override, bin_override=bin_override)
     if not post_sim.ok:
         return {"ok": False, "error": f"Post-layout simulation failed: {post_sim.errors}", "post_netlist": post_net}
-    post_m = extract_metrics(post_sim, output_node=output_node, input_node=input_node).get("primary", {})
-    post_chart = extract_chart_series(post_sim, output_node=output_node, input_node=input_node)
+    post_m = extract_metrics(post_sim, output_node=effective_post_out, input_node=input_node).get("primary", {})
+    post_chart = extract_chart_series(post_sim, output_node=effective_post_out, input_node=input_node)
 
     deltas: list[str] = []
     for k, label in (
@@ -157,6 +219,8 @@ def compare_pre_post_layout(
 
     return {
         "ok": True,
+        "pre_output_node": output_node,
+        "post_output_node": effective_post_out,
         "pre_metrics": pre_m,
         "post_metrics": post_m,
         "pre_chart": pre_chart,

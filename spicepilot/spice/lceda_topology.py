@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import math
 import re
 import zipfile
 from pathlib import Path
@@ -321,7 +322,97 @@ def _point_on_segment(
     return dist <= tol
 
 
-def _parse_esch_jsonl(text: str, document_name: str = "schematic.esch") -> dict[str, Any]:
+def _parse_esym_pins(text: str) -> list[dict[str, Any]]:
+    """Parse relative pin coordinates & names from an EasyEDA Pro SYMBOL/*.esym JSON-Lines file."""
+    pins_map: dict[str, dict[str, Any]] = {}
+    attrs: list[tuple[str, str, str]] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("["):
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, list) or len(rec) < 2:
+            continue
+        rtype = str(rec[0]).strip().upper()
+        if rtype == "PIN":
+            pid = str(rec[1]).strip()
+            dict_payload = next((x for x in rec[2:] if isinstance(x, dict)), None)
+            if dict_payload is not None and _is_number(dict_payload.get("x")) and _is_number(dict_payload.get("y")):
+                pins_map[pid] = {
+                    "pinNumber": str(dict_payload.get("pinNumber") or dict_payload.get("number") or ""),
+                    "pinName": str(dict_payload.get("pinName") or dict_payload.get("name") or ""),
+                    "rx": float(dict_payload["x"]),
+                    "ry": float(dict_payload["y"]),
+                }
+            else:
+                # EasyEDA Pro native .esym PIN format: ["PIN", "e1", show, kind, x, y, length, rot, ...]
+                # or compact ["PIN", "e1", "1", "IN+", x, y]
+                nums = [float(x) for x in rec[2:] if _is_number(x)]
+                strs = [str(x).strip() for x in rec[2:] if isinstance(x, str) and str(x).strip()]
+                if len(rec) >= 6 and all(_is_number(rec[i]) for i in (2, 3, 4, 5)):
+                    rx, ry = float(rec[4]), float(rec[5])
+                elif len(nums) >= 2:
+                    rx, ry = nums[0], nums[1]
+                else:
+                    continue
+                pnum = strs[0] if len(strs) >= 1 else ""
+                pname = strs[1] if len(strs) >= 2 else pnum
+                pins_map[pid] = {"pinNumber": pnum, "pinName": pname, "rx": rx, "ry": ry}
+        elif rtype == "ATTR":
+            if len(rec) >= 5:
+                attrs.append((str(rec[2]).strip(), str(rec[3]).strip(), str(rec[4]).strip() if rec[4] is not None else ""))
+            elif len(rec) == 4:
+                attrs.append((str(rec[1]).strip(), str(rec[2]).strip(), str(rec[3]).strip() if rec[3] is not None else ""))
+
+    for parent_id, key, val in attrs:
+        if parent_id not in pins_map:
+            continue
+        kl = key.lower()
+        if kl in ("number", "pin number", "pinnumber"):
+            pins_map[parent_id]["pinNumber"] = val
+        elif kl in ("name", "pin name", "pinname"):
+            pins_map[parent_id]["pinName"] = val
+
+    out: list[dict[str, Any]] = []
+    for idx, p in enumerate(pins_map.values(), start=1):
+        pnum = p["pinNumber"] or str(idx)
+        pname = p["pinName"] or pnum
+        out.append({"pinNumber": pnum, "pinName": pname, "rx": p["rx"], "ry": p["ry"]})
+    return out
+
+
+def _transform_symbol_pin(
+    rx: float,
+    ry: float,
+    cx: float,
+    cy: float,
+    rotation_deg: float = 0.0,
+    mirror: int = 0,
+) -> tuple[float, float]:
+    """Transform a symbol-relative pin coordinate (rx, ry) into schematic world coordinates."""
+    x_loc = -rx if mirror else rx
+    y_loc = ry
+    rad = math.radians(float(rotation_deg or 0.0))
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    if abs(cos_a) < 1e-12:
+        cos_a = 0.0
+    if abs(sin_a) < 1e-12:
+        sin_a = 0.0
+    wx = cx + (x_loc * cos_a - y_loc * sin_a)
+    wy = cy + (x_loc * sin_a + y_loc * cos_a)
+    return (round(wx, 3), round(wy, 3))
+
+
+def _parse_esch_jsonl(
+    text: str,
+    document_name: str = "schematic.esch",
+    symbol_pins: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
     """Parse native EasyEDA Pro plaintext JSON-Lines (.esch) schematic records into uniform topology."""
     components: dict[str, dict[str, Any]] = {}
     pins: dict[str, dict[str, Any]] = {}
@@ -356,6 +447,9 @@ def _parse_esch_jsonl(text: str, document_name: str = "schematic.esch") -> dict[
                 "otherProperty": {},
                 "pins": [],
                 "xy": None,
+                "symbol_id": "",
+                "rotation": 0.0,
+                "mirror": 0,
             }
             for item in rec[2:]:
                 if isinstance(item, dict):
@@ -373,6 +467,12 @@ def _parse_esch_jsonl(text: str, document_name: str = "schematic.esch") -> dict[
                             comp_rec["lcscPart"] = str(v).strip()
                         elif kl in ("devicetype", "spiceprefix"):
                             comp_rec["deviceType"] = str(v).strip()
+                        elif kl in ("symbol", "symbolid", "symbol_id", "uuid", "device"):
+                            comp_rec["symbol_id"] = str(v).strip()
+                        elif kl in ("rotation", "rot", "angle") and _is_number(v):
+                            comp_rec["rotation"] = float(v)
+                        elif kl == "mirror":
+                            comp_rec["mirror"] = 1 if (v in (1, True, "1", "true", "Y")) else 0
                         elif kl == "otherproperty" and isinstance(v, dict):
                             comp_rec["otherProperty"].update(v)
                         elif kl == "pins" and isinstance(v, list):
@@ -381,6 +481,15 @@ def _parse_esch_jsonl(text: str, document_name: str = "schematic.esch") -> dict[
                             comp_rec["otherProperty"][str(k)] = v
             xy, tokens = _extract_xy_and_tokens(rec[2:])
             comp_rec["xy"] = xy
+            nums_tail = [float(x) for x in rec[2:] if _is_number(x)]
+            if len(nums_tail) >= 3 and comp_rec["rotation"] == 0.0:
+                comp_rec["rotation"] = nums_tail[2]
+            if len(nums_tail) >= 4 and comp_rec["mirror"] == 0:
+                comp_rec["mirror"] = 1 if int(nums_tail[3]) != 0 else 0
+            if tokens and not comp_rec["symbol_id"]:
+                first_tok = tokens[0]
+                if "." in first_tok or (symbol_pins and (first_tok in symbol_pins or Path(first_tok).stem in symbol_pins)):
+                    comp_rec["symbol_id"] = first_tok
             # Heuristic fallback if symbol name is inline (e.g. ["COMPONENT", "e1", "R1", "10k", 100, 200])
             if tokens and not comp_rec["designator"]:
                 if len(tokens) >= 2 and re.match(r"^[A-Za-z]{1,4}\d+[A-Za-z]?$", tokens[0]):
@@ -490,6 +599,8 @@ def _parse_esch_jsonl(text: str, document_name: str = "schematic.esch") -> dict[
                 c["lcscPart"] = val
             elif kl in ("devicetype", "spiceprefix", "spice prefix"):
                 c["deviceType"] = val
+            elif kl in ("symbol", "symbolid", "device", "uuid") and not c["symbol_id"]:
+                c["symbol_id"] = val
         elif parent_id in pins:
             p = pins[parent_id]
             if kl in ("number", "pin number", "pinnumber"):
@@ -504,6 +615,41 @@ def _parse_esch_jsonl(text: str, document_name: str = "schematic.esch") -> dict[
         elif parent_id in wires:
             if kl in ("net", "name", "netname"):
                 wires[parent_id]["net"] = val
+
+    # Synthesize world-coordinate pins from SYMBOL/*.esym for components without inline PIN records
+    if symbol_pins:
+        comps_with_pins = {p.get("parent_id", "") for p in pins.values()}
+        for comp_id, c in components.items():
+            if comp_id in comps_with_pins or c["pins"] or c["xy"] is None:
+                continue
+            cand_keys = [
+                c.get("symbol_id", ""),
+                Path(c.get("symbol_id", "")).stem if c.get("symbol_id") else "",
+                c.get("symbol_id", "").split(".")[0] if "." in c.get("symbol_id", "") else "",
+                c.get("name", ""),
+                c.get("deviceType", ""),
+            ]
+            matched_rel_pins: list[dict[str, Any]] | None = None
+            for ck in cand_keys:
+                if ck and ck in symbol_pins:
+                    matched_rel_pins = symbol_pins[ck]
+                    break
+            if not matched_rel_pins:
+                continue
+            cx, cy = c["xy"]
+            rot = float(c.get("rotation", 0.0))
+            mir = int(c.get("mirror", 0))
+            for idx_p, rp in enumerate(matched_rel_pins, start=1):
+                wx, wy = _transform_symbol_pin(rp["rx"], rp["ry"], cx, cy, rotation_deg=rot, mirror=mir)
+                synth_id = f"{comp_id}_esym_p{idx_p}"
+                pins[synth_id] = {
+                    "id": synth_id,
+                    "parent_id": comp_id,
+                    "pinNumber": rp["pinNumber"],
+                    "pinName": rp["pinName"],
+                    "net": "",
+                    "xy": (wx, wy),
+                }
 
     # Union-Find over quantized geometric points to resolve wire + netflag connectivity
     def _qpt(pt: tuple[float, float]) -> tuple[float, float]:
@@ -621,6 +767,9 @@ def _parse_esch_jsonl(text: str, document_name: str = "schematic.esch") -> dict[
         if not c["designator"] and not c["pins"]:
             continue
         c.pop("xy", None)
+        c.pop("symbol_id", None)
+        c.pop("rotation", None)
+        c.pop("mirror", None)
         if not c["designator"]:
             c["designator"] = c["primitiveId"]
         if not c["value"]:
@@ -654,7 +803,19 @@ def load_lceda_file(file_path: str | Path) -> dict[str, Any]:
                     except Exception:
                         continue
 
-            # 2. Parse native EasyEDA Pro SHEET/*/*.esch (or any *.esch) JSON-Lines schematic sheets
+            # 2. Parse SYMBOL/*.esym symbol pin libraries (for components referencing external .esym pins)
+            symbol_pins: dict[str, list[dict[str, Any]]] = {}
+            for sf in [n for n in names if n.lower().endswith(".esym") and not n.endswith("/")]:
+                try:
+                    sp = _parse_esym_pins(zf.read(sf).decode("utf-8", errors="replace"))
+                    if sp:
+                        symbol_pins[sf] = sp
+                        symbol_pins[Path(sf).name] = sp
+                        symbol_pins[Path(sf).stem] = sp
+                except Exception:
+                    continue
+
+            # 3. Parse native EasyEDA Pro SHEET/*/*.esch (or any *.esch) JSON-Lines schematic sheets
             esch_files = [n for n in names if n.lower().endswith(".esch") and not n.endswith("/")]
             # Prioritize SHEET/*/*.esch first
             esch_files.sort(key=lambda n: (0 if n.upper().startswith("SHEET/") else 1, n))
@@ -663,7 +824,7 @@ def load_lceda_file(file_path: str | Path) -> dict[str, Any]:
                 parsed_sheets: list[str] = []
                 for ef in esch_files:
                     text = zf.read(ef).decode("utf-8", errors="replace")
-                    parsed = _parse_esch_jsonl(text, document_name=ef)
+                    parsed = _parse_esch_jsonl(text, document_name=ef, symbol_pins=symbol_pins or None)
                     if parsed.get("components"):
                         merged_components.extend(parsed["components"])
                         parsed_sheets.append(ef)
@@ -1066,6 +1227,7 @@ def topology_to_spice(
     driven_nets: set[str] = set()
     node_degree: dict[str, int] = {}
     has_excitation_source = False
+    has_single_supply_opamp = False
     load_component: str | None = None
 
     spice_body: list[str] = []
@@ -1285,6 +1447,9 @@ def topology_to_spice(
                 complete_units = [("", {"inp": pin_by_role["inp"], "inn": pin_by_role["inn"], "out": pin_by_role["out"]})]
 
             if complete_units:
+                # Single-supply LCEDA op-amps commonly name their negative supply pin 'GND' (e.g. LM358 pin 4)
+                if "vpos" in pin_by_role and "vneg" not in pin_by_role and "gnd" in pin_by_role:
+                    pin_by_role["vneg"] = pin_by_role["gnd"]
                 has_both_rails = (
                     "vpos" in pin_by_role
                     and "vneg" in pin_by_role
@@ -1296,6 +1461,8 @@ def topology_to_spice(
                 if has_both_rails:
                     model_5p, ports_5p = _resolve_5p_subckt(model_name, custom_lib_text=custom_lib_text)
                     if model_5p:
+                        if pin_by_role["vneg"] == "0":
+                            has_single_supply_opamp = True
                         notes.append(
                             f"运放 `{des}` 已连接正负电源轨 ({pin_by_role['vpos']}/{pin_by_role['vneg']})，自动启用 5 脚轨感知模型 `{model_5p}`"
                         )
@@ -1407,8 +1574,14 @@ def topology_to_spice(
     # Inject excitation source if the schematic had no SPICE V/I source
     if not has_excitation_source:
         if analysis_mode == "ac":
-            spice_body.insert(0, f"Vin {detected_in} 0 AC 1")
-            notes.append(f"原理图未含激励源，已自动在节点 `{detected_in}` 注入交流激励 `Vin {detected_in} 0 AC 1`")
+            if has_single_supply_opamp:
+                spice_body.insert(0, f"Vin {detected_in} 0 DC 0.15 AC 1")
+                notes.append(
+                    f"检测到单电源 5 脚轨感知运放，已在节点 `{detected_in}` 自动注入带 0.15V 直流工作点偏置的交流激励 `Vin {detected_in} 0 DC 0.15 AC 1`（避开 0V 轨截止区）"
+                )
+            else:
+                spice_body.insert(0, f"Vin {detected_in} 0 AC 1")
+                notes.append(f"原理图未含激励源，已自动在节点 `{detected_in}` 注入交流激励 `Vin {detected_in} 0 AC 1`")
         else:
             spice_body.insert(0, f"Vin {detected_in} 0 PULSE(0 5 10u 5u 5u 1m 2m)")
             notes.append(f"原理图未含瞬态激励源，已自动在节点 `{detected_in}` 注入阶跃激励源")

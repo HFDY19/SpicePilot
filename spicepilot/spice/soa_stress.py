@@ -49,6 +49,62 @@ def _infer_rated_power(raw_val: str, mpn: str, r_ohm: float) -> float:
     return 0.125 if r_ohm >= 10.0 else 5.0
 
 
+def _get_branch_current(vecs: dict[str, np.ndarray], comp_name: str) -> np.ndarray | None:
+    cn = comp_name.strip().lower()
+    for cand in (f"{cn}#branch", f"i({cn})", f"@{cn}[i]"):
+        if cand in vecs:
+            return np.real(vecs[cand])
+    return None
+
+
+def _infer_rated_current(raw_val: str, mpn: str, kind: str) -> float:
+    for text in (raw_val, mpn):
+        m = re.search(r"\b(\d+(?:\.\d+)?)\s*A\b", text or "", re.IGNORECASE)
+        if m:
+            return float(m.group(1))
+    lcsc = match_lcsc_basic_part(kind, raw_val.split()[0] if raw_val else "")
+    if lcsc.get("isat_a"):
+        return float(lcsc["isat_a"])
+    return 1.5 if kind == "L" else 1.0
+
+
+def _infer_diode_rated_power(raw_val: str, mpn: str) -> float:
+    text = f"{raw_val} {mpn}".upper()
+    if any(k in text for k in ("SS34", "SS54", "SMB", "SMC", "DO-41", "1N4007", "MBR")):
+        return 1.0
+    if any(k in text for k in ("SS14", "SS24", "1N5819", "SMA")):
+        return 0.5
+    return 0.25
+
+
+def _is_pure_ac_no_dc_bias(summary: Any, plot_vecs: dict[str, np.ndarray], has_tran: bool) -> bool:
+    """Detect pure small-signal .ac netlists that have zero DC/transient excitation bias."""
+    if has_tran:
+        return False
+    has_ac = any(a.lower().startswith(".ac") for a in summary.analyses)
+    if not has_ac:
+        return False
+    for c in summary.components:
+        if c.kind in ("V", "I"):
+            up = c.value.upper()
+            if any(k in up for k in ("PULSE", "SIN", "PWL")):
+                return False
+            m_dc = re.search(r"\bDC\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z]*)", c.value, re.IGNORECASE)
+            if m_dc:
+                try:
+                    if abs(parse_eng_value(m_dc.group(1))) > 1e-6:
+                        return False
+                except ValueError:
+                    pass
+    max_v = 0.0
+    for k, arr in plot_vecs.items():
+        if k.endswith("#branch") or k.startswith("i("):
+            continue
+        if len(arr) > 0:
+            max_v = max(max_v, float(np.max(np.abs(np.real(arr)))))
+    return max_v < 1e-6
+
+
 def run_soa_derating_check(
     netlist: str,
     topology_map: dict[str, Any] | None = None,
@@ -57,7 +113,7 @@ def run_soa_derating_check(
     dll_override: str = "",
     bin_override: str = "",
 ) -> dict[str, Any]:
-    """Run ngspice stress simulation and verify voltage, power, and MLCC DC-bias derating rules."""
+    """Run ngspice stress simulation and verify voltage, power, inductor Isat, diode/LDO thermal, and MLCC DC-bias derating."""
     summary = parse_netlist(netlist)
     comp_meta = (topology_map or {}).get("component_map", topology_map or {})
 
@@ -87,63 +143,143 @@ def run_soa_derating_check(
     n_pts = len(next(iter(plot_vecs.values())))
     _trapz = getattr(np, "trapezoid", None) or np.trapz
 
+    # Steady-state thermal window (last 40% of transient duration) excludes t=0 soft-start ramp
+    steady_mask: np.ndarray | None = None
+    t_steady: np.ndarray | None = None
+    if t_arr is not None and len(t_arr) >= 4 and float(t_arr[-1] - t_arr[0]) > 1e-18:
+        t_cut = float(t_arr[0] + 0.60 * (t_arr[-1] - t_arr[0]))
+        cand_mask = t_arr >= t_cut
+        if int(np.sum(cand_mask)) >= 2:
+            steady_mask = cand_mask
+            t_steady = t_arr[cand_mask]
+
+    def _steady_mean(wave: np.ndarray) -> float:
+        if t_steady is not None and steady_mask is not None and float(t_steady[-1] - t_steady[0]) > 1e-18:
+            return float(_trapz(wave[steady_mask], t_steady) / float(t_steady[-1] - t_steady[0]))
+        if t_arr is not None and len(t_arr) >= 2 and float(t_arr[-1] - t_arr[0]) > 1e-18:
+            return float(_trapz(wave, t_arr) / float(t_arr[-1] - t_arr[0]))
+        return float(np.mean(wave))
+
+    def _steady_rms(wave: np.ndarray) -> float:
+        if t_steady is not None and steady_mask is not None and float(t_steady[-1] - t_steady[0]) > 1e-18:
+            w = wave[steady_mask]
+            return float(np.sqrt(max(0.0, float(_trapz(w**2, t_steady)) / float(t_steady[-1] - t_steady[0]))))
+        if t_arr is not None and len(t_arr) >= 2 and float(t_arr[-1] - t_arr[0]) > 1e-18:
+            return float(np.sqrt(max(0.0, float(_trapz(wave**2, t_arr)) / float(t_arr[-1] - t_arr[0]))))
+        return float(np.sqrt(np.mean(wave**2)))
+
+    pure_ac_only = _is_pure_ac_no_dc_bias(summary, plot_vecs, has_tran)
+
+    # Pre-index node -> components and inductor current waveforms for KCL diode/LDO current estimation
+    node_comps: dict[str, list[Any]] = {}
+    inductor_currents: dict[str, np.ndarray] = {}
+    for c in summary.components:
+        for nd in c.nodes:
+            nl = nd.strip().lower()
+            if nl != "0":
+                node_comps.setdefault(nl, []).append(c)
+
+    def _resolve_inductor_current(ind_comp: Any) -> np.ndarray | None:
+        direct = _get_branch_current(plot_vecs, ind_comp.name)
+        if direct is not None and len(direct) == n_pts:
+            return direct
+        # Fallback: series DCR / sense resistor sharing a 2-component node with this inductor
+        for nd in ind_comp.nodes:
+            nl = nd.strip().lower()
+            if nl == "0":
+                continue
+            peers = [p for p in node_comps.get(nl, []) if p.name != ind_comp.name]
+            if len(peers) == 1 and peers[0].kind == "R" and len(peers[0].nodes) >= 2:
+                try:
+                    rv = parse_eng_value(peers[0].value.split()[0])
+                    if rv > 0:
+                        vr1 = _get_node_waveform(plot_vecs, peers[0].nodes[0], n_pts)
+                        vr2 = _get_node_waveform(plot_vecs, peers[0].nodes[1], n_pts)
+                        return (vr1 - vr2) / rv
+                except ValueError:
+                    pass
+        return None
+
+    for c in summary.components:
+        if c.kind == "L":
+            iw = _resolve_inductor_current(c)
+            if iw is not None:
+                inductor_currents[c.name.upper()] = iw
+
     items: list[dict[str, Any]] = []
     risk_pids: list[str] = []
     risk_des: list[str] = []
     risk_nets: list[str] = []
 
     for comp in summary.components:
-        if comp.kind not in ("R", "C", "L", "D"):
+        if comp.kind not in ("R", "C", "L", "D", "X", "M", "Q"):
             continue
         if len(comp.nodes) < 2:
             continue
+        # Only inspect X subcircuits when they look like power LDO/regulators
+        if comp.kind == "X":
+            model_tok = comp.value.split()[-1].upper() if comp.value else ""
+            if not re.search(r"(?:AMS1117|LM1117|XC6206|ME6211|LM78|LDO|REG)", model_tok):
+                continue
 
-        v1 = _get_node_waveform(plot_vecs, comp.nodes[0], n_pts)
-        v2 = _get_node_waveform(plot_vecs, comp.nodes[1], n_pts)
+        if comp.kind == "X" and len(comp.nodes) >= 3:
+            v1 = _get_node_waveform(plot_vecs, comp.nodes[0], n_pts)
+            v2 = _get_node_waveform(plot_vecs, comp.nodes[2], n_pts)
+        elif comp.kind in ("M", "Q") and len(comp.nodes) >= 3:
+            # Vds (D-S) for MOSFET, Vce (C-E) for BJT
+            v1 = _get_node_waveform(plot_vecs, comp.nodes[0], n_pts)
+            v2 = _get_node_waveform(plot_vecs, comp.nodes[2], n_pts)
+        else:
+            v1 = _get_node_waveform(plot_vecs, comp.nodes[0], n_pts)
+            v2 = _get_node_waveform(plot_vecs, comp.nodes[1], n_pts)
         vdiff = v1 - v2
 
-        if t_arr is not None and len(t_arr) >= 2 and float(t_arr[-1] - t_arr[0]) > 1e-18:
-            dur = float(t_arr[-1] - t_arr[0])
-            v_dc = float(_trapz(vdiff, t_arr) / dur)
-            v_rms = float(np.sqrt(max(0.0, float(_trapz(vdiff**2, t_arr)) / dur)))
-        else:
-            v_dc = float(np.mean(vdiff))
-            v_rms = float(np.sqrt(np.mean(vdiff**2)))
-
+        v_dc = _steady_mean(vdiff)
+        v_rms = _steady_rms(vdiff)
         v_peak = float(np.max(np.abs(vdiff)))
+
         meta = comp_meta.get(comp.name) or comp_meta.get(comp.name.upper()) or {}
         prim_id = meta.get("primitiveId") or f"sim_{comp.name}"
         raw_val_full = str(meta.get("value") or comp.value)
         mpn = str(meta.get("manufacturerPart") or "")
 
-        status = "PASS"
-        diag = "电热应力在安全降额范围内"
+        status = "INFO" if pure_ac_only else "PASS"
+        diag = (
+            "纯小信号 AC 网表无直流工作点/瞬态偏置，无法评估直流电热应力（请补充供电轨或切换 .tran 瞬态仿真）"
+            if pure_ac_only
+            else "电热应力在安全降额范围内"
+        )
         i_rms = 0.0
+        i_peak = 0.0
         p_avg = 0.0
         v_rated: float | None = None
+        i_rated: float | None = None
         p_rated: float | None = None
         v_ratio: float | None = None
+        i_ratio: float | None = None
         p_ratio: float | None = None
         dc_bias_eff_pct: float | None = None
 
-        if comp.kind == "R":
+        if not pure_ac_only and comp.kind == "R":
             try:
                 r_val = parse_eng_value(comp.value.split()[0])
                 if r_val > 0:
+                    i_wave = vdiff / r_val
                     i_rms = v_rms / r_val
+                    i_peak = float(np.max(np.abs(i_wave)))
                     p_avg = (v_rms**2) / r_val
                     p_rated = _infer_rated_power(raw_val_full, mpn, r_val)
                     p_ratio = p_avg / p_rated if p_rated > 0 else 0.0
                     if p_ratio > 1.0:
                         status = "FAIL"
-                        diag = f"过功率烧毁风险！实测功耗 {p_avg*1000:.1f} mW 超过额定 {p_rated*1000:.0f} mW ({p_ratio*100:.0f}%)"
+                        diag = f"过功率烧毁风险！稳态功耗 {p_avg*1000:.1f} mW 超过额定 {p_rated*1000:.0f} mW ({p_ratio*100:.0f}%)"
                     elif p_ratio > max_p_ratio:
                         status = "WARNING"
-                        diag = f"功耗超出 {int(max_p_ratio*100)}% 降额规范（实测 {p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW），建议升封装"
+                        diag = f"功耗超出 {int(max_p_ratio*100)}% 降额规范（稳态 {p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW），建议升封装"
             except ValueError:
                 pass
 
-        elif comp.kind == "C":
+        elif not pure_ac_only and comp.kind == "C":
             v_rated = _infer_rated_voltage(raw_val_full, mpn, "C")
             v_ratio = v_peak / v_rated if v_rated > 0 else 0.0
             diel = "C0G" if any(k in raw_val_full.upper() for k in ("C0G", "NP0")) else ("X5R" if "X5R" in raw_val_full.upper() else "X7R")
@@ -164,17 +300,104 @@ def run_soa_derating_check(
                 status = "WARNING"
                 diag = f"MLCC ({diel}) 直流偏压 {abs(v_dc):.2f}V 下有效容值衰减至 {dc_bias_eff_pct:.1f}%，建议换高耐压或大封装"
 
-        elif comp.kind == "D":
+        elif not pure_ac_only and comp.kind == "L":
+            i_wave = inductor_currents.get(comp.name.upper())
+            i_rated = _infer_rated_current(raw_val_full, mpn, "L")
+            lcsc_l = match_lcsc_basic_part("L", comp.value.split()[0])
+            dcr_est = float(lcsc_l.get("dcr") or 0.1)
+            if i_wave is not None:
+                i_peak = float(np.max(np.abs(i_wave)))
+                i_rms = _steady_rms(i_wave)
+                p_avg = (i_rms**2) * dcr_est
+                i_ratio = i_peak / i_rated if i_rated > 0 else 0.0
+                if i_ratio > 1.0:
+                    status = "FAIL"
+                    diag = f"电感磁饱和风险！峰值电流 {i_peak:.2f}A 超过饱和电流 Isat={i_rated:.2f}A ({i_ratio*100:.0f}%)"
+                elif i_ratio > 0.80:
+                    status = "WARNING"
+                    diag = f"电感电流接近饱和边界（峰值 {i_peak:.2f}A / Isat={i_rated:.2f}A = {i_ratio*100:.0f}% > 80%）"
+                else:
+                    diag = f"电感电流在安全范围内（峰值 {i_peak:.2f}A / Isat={i_rated:.2f}A，稳态 RMS {i_rms:.2f}A）"
+            else:
+                diag = "未能提取该电感支路电流波形（建议确认网表连接）"
+
+        elif not pure_ac_only and comp.kind == "D":
             v_rated = _infer_rated_voltage(raw_val_full, mpn, "D")
+            p_rated = _infer_diode_rated_power(raw_val_full, mpn)
             v_rev_peak = float(max(0.0, -np.min(vdiff)))
             v_peak = max(v_peak, v_rev_peak)
             v_ratio = v_rev_peak / v_rated if v_rated > 0 else 0.0
+
+            # Estimate forward conduction current: direct branch vector or KCL from attached inductor during freewheeling
+            i_fwd = _get_branch_current(plot_vecs, comp.name)
+            if i_fwd is None:
+                for nd in comp.nodes:
+                    nl = nd.strip().lower()
+                    if nl == "0":
+                        continue
+                    for peer in node_comps.get(nl, []):
+                        if peer.kind == "L" and peer.name.upper() in inductor_currents:
+                            il = np.abs(inductor_currents[peer.name.upper()])
+                            # Diode conducts when forward-biased (vdiff > 0.15V)
+                            i_fwd = np.where(vdiff > 0.15, il, 0.0)
+                            break
+                    if i_fwd is not None:
+                        break
+            if i_fwd is not None:
+                i_pos = np.maximum(0.0, i_fwd)
+                i_peak = float(np.max(i_pos))
+                i_rms = _steady_rms(i_pos)
+                p_inst = np.maximum(0.0, vdiff * i_pos)
+                p_avg = _steady_mean(p_inst)
+                p_ratio = p_avg / p_rated if p_rated > 0 else 0.0
+
             if v_ratio > 1.0:
                 status = "FAIL"
                 diag = f"二极管反向击穿风险！峰值反压 {v_rev_peak:.2f}V > BV {v_rated:.0f}V"
+            elif p_ratio is not None and p_ratio > 1.0:
+                status = "FAIL"
+                diag = f"二极管正向导通热过载！稳态损耗 {p_avg*1000:.1f} mW > 额定 {p_rated*1000:.0f} mW"
             elif v_ratio > max_v_ratio:
                 status = "WARNING"
                 diag = f"二极管反压超过 {int(max_v_ratio*100)}% 降额（{v_rev_peak:.2f}V / {v_rated:.0f}V）"
+            elif p_ratio is not None and p_ratio > max_p_ratio:
+                status = "WARNING"
+                diag = f"二极管导通功耗超出 {int(max_p_ratio*100)}% 降额（稳态 {p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW）"
+
+        elif not pure_ac_only and comp.kind == "X":
+            # Power LDO thermal dissipation: (Vin - Vout) * I_load
+            out_nd = comp.nodes[2].strip().lower()
+            i_load = np.zeros(n_pts, dtype=float)
+            for peer in node_comps.get(out_nd, []):
+                if peer.kind == "R" and len(peer.nodes) >= 2:
+                    try:
+                        rv = parse_eng_value(peer.value.split()[0])
+                        if rv > 0:
+                            vr = _get_node_waveform(plot_vecs, peer.nodes[0], n_pts) - _get_node_waveform(plot_vecs, peer.nodes[1], n_pts)
+                            i_load += np.abs(vr) / rv
+                    except ValueError:
+                        pass
+            i_peak = float(np.max(i_load))
+            i_rms = _steady_rms(i_load)
+            p_avg = _steady_mean(np.maximum(0.0, vdiff * i_load))
+            p_rated = 0.25 if any(k in raw_val_full.upper() for k in ("XC6206", "ME6211", "SOT-23")) else 1.0
+            p_ratio = p_avg / p_rated if p_rated > 0 else 0.0
+            if p_ratio > 1.0:
+                status = "FAIL"
+                diag = f"LDO 压差热过载！功耗 {p_avg*1000:.1f} mW 超过封装额定 {p_rated*1000:.0f} mW"
+            elif p_ratio > max_p_ratio:
+                status = "WARNING"
+                diag = f"LDO 功耗偏高（{p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW），建议加散热铜皮或改用 DC-DC"
+
+        elif not pure_ac_only and comp.kind in ("M", "Q"):
+            v_rated = _infer_rated_voltage(raw_val_full, mpn, comp.kind)
+            v_ratio = v_peak / v_rated if v_rated > 0 else 0.0
+            if v_ratio > 1.0:
+                status = "FAIL"
+                diag = f"有源管耐压越限！峰值 Vds/Vce={v_peak:.2f}V > 额定 {v_rated:.0f}V"
+            elif v_ratio > max_v_ratio:
+                status = "WARNING"
+                diag = f"有源管耐压裕量不足（{v_peak:.2f}V / {v_rated:.0f}V = {v_ratio*100:.0f}%）"
 
         if status in ("FAIL", "WARNING"):
             risk_pids.append(prim_id)
@@ -192,11 +415,14 @@ def run_soa_derating_check(
                 "nodes": comp.nodes,
                 "v_peak_v": round(v_peak, 4),
                 "v_dc_v": round(v_dc, 4),
+                "i_peak_a": round(i_peak, 5),
                 "i_rms_a": round(i_rms, 5),
                 "p_avg_w": round(p_avg, 5),
                 "v_rated_v": v_rated,
+                "i_rated_a": i_rated,
                 "p_rated_w": p_rated,
                 "v_ratio_pct": round(v_ratio * 100.0, 1) if v_ratio is not None else None,
+                "i_ratio_pct": round(i_ratio * 100.0, 1) if i_ratio is not None else None,
                 "p_ratio_pct": round(p_ratio * 100.0, 1) if p_ratio is not None else None,
                 "dc_bias_eff_pct": dc_bias_eff_pct,
                 "status": status,
@@ -206,16 +432,25 @@ def run_soa_derating_check(
 
     fail_cnt = sum(1 for it in items if it["status"] == "FAIL")
     warn_cnt = sum(1 for it in items if it["status"] == "WARNING")
-    overall = "FAIL" if fail_cnt > 0 else ("WARNING" if warn_cnt > 0 else "PASS")
-    summary_zh = (
-        f"SOA 降额审查发现 {fail_cnt} 个高危越限器件、{warn_cnt} 个降额/偏压预警器件（{', '.join(risk_des)}）。"
-        if (fail_cnt + warn_cnt) > 0
-        else f"全部 {len(items)} 个器件的耐压、功耗与 MLCC 直流偏压均符合硬件降额规范。"
-    )
+    if pure_ac_only:
+        overall = "INFO_AC_ONLY"
+        summary_zh = (
+            "当前为纯小信号 .ac 网表（无直流电源轨或瞬态激励偏置），不适用直流电热应力判定；"
+            "建议补充电源轨或切换 .tran 瞬态分析后重新执行 SOA 降额审查。"
+        )
+    else:
+        overall = "FAIL" if fail_cnt > 0 else ("WARNING" if warn_cnt > 0 else "PASS")
+        summary_zh = (
+            f"SOA 降额审查发现 {fail_cnt} 个高危越限器件、{warn_cnt} 个降额/偏压/饱和预警器件（{', '.join(risk_des)}）。"
+            if (fail_cnt + warn_cnt) > 0
+            else f"全部 {len(items)} 个器件的耐压、稳态功耗、电感饱和电流与 MLCC 直流偏压均符合硬件降额规范。"
+        )
 
     return {
         "ok": True,
         "overall_status": overall,
+        "pure_ac_only": pure_ac_only,
+        "steady_state_window": "last_40pct" if steady_mask is not None else "op_or_full",
         "fail_count": fail_cnt,
         "warning_count": warn_cnt,
         "total_checked": len(items),

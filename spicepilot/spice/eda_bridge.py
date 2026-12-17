@@ -136,14 +136,32 @@ def generate_bom_diff(
     final_netlist: str,
     series: str = "E24",
     include_virtual: bool = False,
+    soa_result: dict[str, Any] | None = None,
+    rca_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a structured BOM Engineering Change Order (ECO) diff in JSON, Markdown, and CSV.
 
     By default (`include_virtual=False`), virtual SPICE sources/behavioral helpers (V/I/E/G/F/H/B/S)
     are filtered out so the BOM only contains physical PCB components.
+    When `soa_result` or `rca_result` is supplied, LCSC Basic Library matching automatically respects
+    SOA voltage/power derating (70% V / 50% P) and upgrades temperature-drift culprit capacitors to C0G!
     """
     init_sum = parse_netlist(initial_netlist)
     final_sum = parse_netlist(final_netlist)
+
+    # Index SOA stress items & Temp-RCA culprit capacitors for intelligent LCSC Basic selection
+    soa_map: dict[str, dict[str, Any]] = {}
+    if isinstance(soa_result, dict):
+        for it in soa_result.get("items") or []:
+            if isinstance(it, dict) and it.get("designator"):
+                soa_map[str(it["designator"]).upper()] = it
+
+    temp_culprit_caps: set[str] = set()
+    if isinstance(rca_result, dict):
+        for ta in rca_result.get("temperature_attribution") or []:
+            if isinstance(ta, dict) and str(ta.get("kind", "")).upper() == "C":
+                if float(ta.get("temp_contribution_pct", 0.0)) >= 30.0:
+                    temp_culprit_caps.add(str(ta.get("designator", "")).upper())
 
     init_comps = {
         c.name.upper(): c
@@ -190,7 +208,44 @@ def generate_bom_diff(
             except ValueError:
                 pass
 
-        lcsc_info = match_lcsc_basic_part(kind, std_match["spice_notation"] if std_match else v1) if v1 != "-" else {}
+        # SOA + Temp-RCA smart derating constraints passed into LCSC Basic Library matching
+        min_v = 0.0
+        min_p = 0.0
+        prefer_c0g = False
+        upgrade_tags: list[str] = []
+        soa_item = soa_map.get(ref.upper())
+        if soa_item and soa_item.get("status") != "INFO":
+            if kind == "C" and float(soa_item.get("v_peak_v") or 0.0) > 0:
+                req_v = float(soa_item["v_peak_v"]) / 0.70
+                if req_v > 16.0:
+                    min_v = req_v
+                    upgrade_tags.append(f"SOA耐压降额≥{req_v:.0f}V")
+            elif kind == "R" and float(soa_item.get("p_avg_w") or 0.0) > 0:
+                req_p = float(soa_item["p_avg_w"]) / 0.50
+                if req_p > 0.10:
+                    min_p = req_p
+                    upgrade_tags.append(f"SOA功耗降额≥{req_p*1000:.0f}mW")
+        if kind == "C" and ref.upper() in temp_culprit_caps:
+            prefer_c0g = True
+            upgrade_tags.append("温漂RCA推荐升级C0G")
+
+        lcsc_info = (
+            match_lcsc_basic_part(
+                kind,
+                std_match["spice_notation"] if std_match else v1,
+                min_voltage_v=min_v,
+                min_power_w=min_p,
+                prefer_c0g=prefer_c0g,
+            )
+            if v1 != "-"
+            else {}
+        )
+        base_note = lcsc_info.get("description") or _recommend_package_spec(
+            kind, std_match["spice_notation"] if std_match else v1, series
+        )
+        if upgrade_tags:
+            base_note = f"[{' / '.join(upgrade_tags)}] {base_note}"
+
         rows.append(
             {
                 "designator": ref,
@@ -203,19 +258,25 @@ def generate_bom_diff(
                 "recommended_e_series": std_match["spice_notation"] if std_match else v1,
                 "e_series_error_pct": std_match["relative_error_pct"] if std_match else None,
                 "lcsc_part": lcsc_info.get("lcsc_part", ""),
+                "package": lcsc_info.get("package", ""),
+                "dielectric": lcsc_info.get("dielectric"),
                 "basic_library": bool(lcsc_info.get("basic_library", False)),
                 "extended_fee_saved_cny": float(lcsc_info.get("extended_fee_saved_cny", 0.0)),
-                "procurement_note": lcsc_info.get("description")
-                or _recommend_package_spec(kind, std_match["spice_notation"] if std_match else v1, series),
+                "upgrade_reasons": upgrade_tags,
+                "procurement_note": base_note,
             }
         )
 
     changed_rows = [r for r in rows if r["changed"]]
-    total_fee_saved = round(sum(r["extended_fee_saved_cny"] for r in rows if r["basic_library"]), 2)
+    basic_cnt = sum(1 for r in rows if r["basic_library"])
+    mod_basic_cnt = sum(1 for r in changed_rows if r["basic_library"])
+    # Honest fee-saving metric: only modified/added basic-library parts avoid introducing new extended-lib feeder fees!
+    modified_fee_saved = round(sum(r["extended_fee_saved_cny"] for r in changed_rows if r["basic_library"]), 2)
+    all_basic_equiv = round(sum(r["extended_fee_saved_cny"] for r in rows if r["basic_library"]), 2)
 
     # Build Markdown table
     md_lines = [
-        f"## BOM 工程变更单 (ECO · 标准系列 {series} · 嘉立创 SMT 基础库关联)",
+        f"## BOM 工程变更单 (ECO · 标准系列 {series} · 嘉立创 SMT 基础库覆盖 {basic_cnt}/{len(rows)} 款)",
         "",
         "| 位号 | 类型 | 状态 | 原参数 | 优化后参数 | 变化幅度 | 推荐标准件 | 立创编号 (基础库) | 建议采购规格 |",
         "|------|------|------|--------|------------|----------|------------|-------------------|--------------|",
@@ -256,7 +317,11 @@ def generate_bom_diff(
         "series": series,
         "total_components": len(rows),
         "modified_count": len(changed_rows),
-        "estimated_extended_fee_saved_cny": total_fee_saved,
+        "basic_library_count": basic_cnt,
+        "basic_library_coverage": f"{basic_cnt}/{len(rows)}",
+        "modified_basic_count": mod_basic_cnt,
+        "estimated_extended_fee_saved_cny": modified_fee_saved,
+        "all_basic_fee_equivalent_cny": all_basic_equiv,
         "rows": rows,
         "changed_rows": changed_rows,
         "markdown": markdown,

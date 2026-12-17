@@ -377,6 +377,9 @@ def optimize_circuit_parameters(
     snap_e_series: str = "E24",
     max_evals: int = 35,
     prefer_lcsc_basic: bool = False,
+    prefer_c0g: bool = False,
+    min_cap_voltage_v: float = 0.0,
+    min_res_power_w: float = 0.0,
     dll_override: str = "",
     bin_override: str = "",
 ) -> dict[str, Any]:
@@ -552,7 +555,13 @@ def optimize_circuit_parameters(
                 for p_name, p_val in upd.items():
                     kind = p_name[0].upper()
                     if kind in ("R", "C", "L"):
-                        lm = match_lcsc_basic_part(kind, p_val)
+                        lm = match_lcsc_basic_part(
+                            kind,
+                            p_val,
+                            min_voltage_v=min_cap_voltage_v if kind == "C" else 0.0,
+                            min_power_w=min_res_power_w if kind == "R" else 0.0,
+                            prefer_c0g=prefer_c0g if kind == "C" else False,
+                        )
                         if not lm.get("basic_library"):
                             non_basic_cnt += 1
                 # Small cost penalty for extended-library parts (prefers 0-fee SMT basic parts when loss is close!)
@@ -581,7 +590,13 @@ def optimize_circuit_parameters(
     for ch in final_changes:
         if "target" in ch and "new" in ch:
             k = str(ch["target"])[0].upper()
-            lm = match_lcsc_basic_part(k, str(ch["new"]))
+            lm = match_lcsc_basic_part(
+                k,
+                str(ch["new"]),
+                min_voltage_v=min_cap_voltage_v if k == "C" else 0.0,
+                min_power_w=min_res_power_w if k == "R" else 0.0,
+                prefer_c0g=prefer_c0g if k == "C" else False,
+            )
             lcsc_recs.append({"designator": ch["target"], "value": ch["new"], **lm})
             fee_saved += float(lm.get("extended_fee_saved_cny", 0.0))
 

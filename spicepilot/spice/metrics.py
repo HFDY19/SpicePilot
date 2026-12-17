@@ -57,6 +57,7 @@ def _extract_ac_metrics(
     output_node: str | None = None,
     input_node: str | None = None,
     check_freq_hz: float | None = None,
+    loop_gain: bool = False,
 ) -> dict[str, Any]:
     freq_vec = vecs.get("frequency")
     if freq_vec is None:
@@ -163,17 +164,21 @@ def _extract_ac_metrics(
             db_lo = float(np.interp(np.log10(lo_f), np.log10(np.maximum(freq, 1e-12)), mag_db))
             rolloff_db_per_dec = round(db_hi - db_lo, 2)
 
-    # Loop Stability Metrics: Unity-Gain Frequency (0 dB), Phase Margin (PM), Gain Margin (GM)
+    # Unity-Gain (0 dB) Crossover & Phase; only label as open-loop Phase/Gain Margin when loop_gain is active
+    is_loop = bool(loop_gain) or any(tok in resolved_out.lower() for tok in ("loop_gain", "t_loop", "open_loop", "aol"))
     f_0db_hz: float | None = None
+    phase_at_0db_deg: float | None = None
     phase_margin_deg: float | None = None
     for i in range(len(mag_db) - 1):
         if mag_db[i] >= 0.0 and mag_db[i + 1] < 0.0:
             f_0db_hz, frac = _interp_log_crossing(freq, mag_db, i, 0.0)
             ph_0db = float(phase_deg[i] + frac * (phase_deg[i + 1] - phase_deg[i]))
-            # Normalize phase into (-360, 0] for standard PM = 180 + phase
+            # Normalize phase into (-360, 0]
             while ph_0db > 0.0:
                 ph_0db -= 360.0
-            phase_margin_deg = round(180.0 + ph_0db, 2)
+            phase_at_0db_deg = round(ph_0db, 2)
+            if is_loop:
+                phase_margin_deg = round(180.0 + ph_0db, 2)
             break
 
     f_180_hz: float | None = None
@@ -182,7 +187,8 @@ def _extract_ac_metrics(
         if phase_deg[i] >= -180.0 and phase_deg[i + 1] < -180.0:
             f_180_hz, frac = _interp_log_crossing(freq, phase_deg, i, -180.0)
             mag_180 = float(mag_db[i] + frac * (mag_db[i + 1] - mag_db[i]))
-            gain_margin_db = round(-mag_180, 2)
+            if is_loop:
+                gain_margin_db = round(-mag_180, 2)
             break
 
     result: dict[str, Any] = {
@@ -206,7 +212,9 @@ def _extract_ac_metrics(
         "notch_depth_db": notch_depth_db,
         "phase_at_f3db_deg": round(phase_at_f3db, 2) if phase_at_f3db is not None else None,
         "rolloff_db_per_dec": rolloff_db_per_dec,
+        "is_loop_gain": is_loop,
         "unity_gain_freq_hz": round(f_0db_hz, 3) if f_0db_hz is not None else None,
+        "phase_at_0db_deg": phase_at_0db_deg,
         "phase_margin_deg": phase_margin_deg,
         "phase_180_freq_hz": round(f_180_hz, 3) if f_180_hz is not None else None,
         "gain_margin_db": gain_margin_db,
@@ -436,6 +444,7 @@ def extract_metrics(
     output_node: str | None = None,
     input_node: str | None = None,
     check_freq_hz: float | None = None,
+    loop_gain: bool = False,
 ) -> dict[str, Any]:
     """Extract structured metrics across all plots produced by a SimulationResult."""
     if not sim.ok:
@@ -459,6 +468,7 @@ def extract_metrics(
                 output_node=output_node,
                 input_node=input_node,
                 check_freq_hz=check_freq_hz,
+                loop_gain=loop_gain,
             )
         elif low.startswith("tran") or "time" in vecs:
             m = _extract_tran_metrics(vecs, output_node=output_node)
