@@ -20,15 +20,19 @@ from spicepilot.spice.boundary_rca import (
     search_failure_boundaries,
 )
 from spicepilot.spice.eda_bridge import generate_bom_diff
+from spicepilot.spice.lceda_topology import slice_subcircuit_topology
+from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
 from spicepilot.spice.metrics import extract_metrics
-from spicepilot.spice.model_library import resolve_and_complete_models
+from spicepilot.spice.model_library import resolve_and_complete_models, synthesize_datasheet_model
 from spicepilot.spice.parser import (
     nearest_e_series,
     parse_eng_value,
     update_netlist_values,
     validate_netlist,
 )
+from spicepilot.spice.pcb_parasitics import compare_pre_post_layout
 from spicepilot.spice.plotter import extract_chart_series, plot_simulation
+from spicepilot.spice.soa_stress import run_soa_derating_check
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
 
@@ -413,6 +417,111 @@ def build_tool_definitions() -> list[ToolDefinition]:
                 "required": ["spec_bounds"],
             },
         ),
+        ToolDefinition(
+            name="run_soa_check",
+            description=(
+                "Run hardware Safe Operating Area (SOA) electrical & thermal derating check on the current working "
+                "netlist (peak voltage vs rated V, steady power vs package rating, inductor peak current vs Isat, "
+                "diode/LDO dissipation, and MLCC DC-bias capacitance loss)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "max_v_ratio": {"type": "number", "description": "Voltage derating ratio limit (default 0.70)."},
+                    "max_p_ratio": {"type": "number", "description": "Power derating ratio limit (default 0.50)."},
+                },
+                "required": [],
+            },
+        ),
+        ToolDefinition(
+            name="match_lcsc_basic",
+            description=(
+                "Match a component value to 嘉立创 SMT 基础库 (LCSC Basic Library, zero extended feeder fee) "
+                "with optional minimum voltage, minimum power, or C0G low-temp-drift dielectric preference."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "description": "Component kind: R, C, L, D, M, or X."},
+                    "value_str": {"type": "string", "description": "Component value or part name, e.g. '4.7k', '100n', 'LM358'."},
+                    "min_voltage_v": {"type": "number", "description": "Minimum rated voltage (V) for capacitors."},
+                    "min_power_w": {"type": "number", "description": "Minimum rated power (W) for resistors."},
+                    "prefer_c0g": {"type": "boolean", "description": "Prefer ultra-low-drift C0G/NP0 dielectric for capacitors."},
+                },
+                "required": ["kind", "value_str"],
+            },
+        ),
+        ToolDefinition(
+            name="slice_subcircuit",
+            description=(
+                "Slice a local analog/power subcircuit from a large multi-IC LCEDA Pro schematic topology JSON "
+                "either by selected primitive IDs or by BFS hops from a target signal net (stopping at MCU/digital ICs)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "topology": {"type": "object", "description": "Full LCEDA Pro schematic topology JSON object."},
+                    "selected_primitive_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of box-selected primitiveIds or designators.",
+                    },
+                    "target_net": {"type": "string", "description": "Optional seed signal net for BFS slicing (e.g. 'ADC_IN')."},
+                    "max_hops": {"type": "integer", "description": "Maximum BFS hops from target_net (default 2)."},
+                },
+                "required": ["topology"],
+            },
+        ),
+        ToolDefinition(
+            name="synthesize_datasheet_model",
+            description=(
+                "Synthesize a parameterized ngspice .subckt/.model from datasheet specs (opamp/ldo/nmos/diode), "
+                "run an automated ngspice testbench verification, and optionally append it into the working netlist."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "model_name": {"type": "string", "description": "Target SPICE model/subckt name, e.g. 'SGM358'."},
+                    "category": {
+                        "type": "string",
+                        "enum": ["opamp", "ldo", "nmos", "diode"],
+                        "description": "Device category.",
+                    },
+                    "specs": {"type": "object", "description": "Datasheet electrical parameters (e.g. gbw_hz, aol, pins, vout_v, vdrop_v, vto, rdson)."},
+                    "inject_into_netlist": {"type": "boolean", "description": "Append synthesized model before .end of current working netlist (default true)."},
+                },
+                "required": ["model_name", "category"],
+            },
+        ),
+        ToolDefinition(
+            name="compare_pcb_parasitics",
+            description=(
+                "Back-annotate microstrip PCB trace inductance/resistance/capacitance parasitics onto specified nets "
+                "and compare Pre-Layout vs Post-Layout simulation metrics."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "trace_specs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "net": {"type": "string"},
+                                "length_mm": {"type": "number"},
+                                "width_mm": {"type": "number"},
+                                "vias": {"type": "integer"},
+                            },
+                            "required": ["net", "length_mm"],
+                        },
+                        "description": "List of PCB trace specs to back-annotate.",
+                    },
+                    "output_node": {"type": "string", "description": "Target output node to compare."},
+                    "input_node": {"type": "string", "description": "Optional input reference node."},
+                },
+                "required": ["trace_specs"],
+            },
+        ),
     ]
 
 
@@ -448,6 +557,8 @@ class SpiceToolRuntime:
         self._pending_changes: list[dict[str, Any]] = []
         self.last_output_node: str | None = None
         self.last_input_node: str | None = None
+        self.last_soa_result: dict[str, Any] | None = None
+        self.last_rca_result: dict[str, Any] | None = None
 
     def execute(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Dispatch a tool call from any LLM provider and return JSON-serializable result."""
@@ -676,12 +787,16 @@ class SpiceToolRuntime:
                     self.initial_netlist,
                     self.current_netlist,
                     series=series,
+                    soa_result=self.last_soa_result,
+                    rca_result=self.last_rca_result,
                 )
                 return {
                     "ok": res["ok"],
                     "series": res["series"],
                     "total_components": res["total_components"],
                     "modified_count": res["modified_count"],
+                    "basic_library_coverage": res.get("basic_library_coverage"),
+                    "estimated_extended_fee_saved_cny": res.get("estimated_extended_fee_saved_cny"),
                     "changed_rows": res["changed_rows"],
                     "markdown": res["markdown"],
                 }
@@ -729,6 +844,7 @@ class SpiceToolRuntime:
                     boundary_result=bounds,
                     spec_bounds=spec_bounds,
                 )
+                self.last_rca_result = rca
                 return {
                     "ok": True,
                     "nominal": bounds["nominal"],
@@ -743,6 +859,72 @@ class SpiceToolRuntime:
                     "temperature_attribution": rca.get("temperature_attribution", []),
                     "load_attribution": rca.get("load_attribution", {}),
                 }
+
+            if tool_name == "run_soa_check":
+                if not self.current_netlist.strip():
+                    return {"ok": False, "error": "No working netlist loaded."}
+                res = run_soa_derating_check(
+                    self.current_netlist,
+                    max_v_ratio=float(arguments.get("max_v_ratio", 0.70)),
+                    max_p_ratio=float(arguments.get("max_p_ratio", 0.50)),
+                    dll_override=self.dll_override,
+                    bin_override=self.bin_override,
+                )
+                if res.get("ok"):
+                    self.last_soa_result = res
+                return res
+
+            if tool_name == "match_lcsc_basic":
+                return match_lcsc_basic_part(
+                    kind=str(arguments.get("kind") or "R"),
+                    value_str=str(arguments.get("value_str") or ""),
+                    min_voltage_v=float(arguments.get("min_voltage_v", 0.0)),
+                    min_power_w=float(arguments.get("min_power_w", 0.0)),
+                    prefer_c0g=bool(arguments.get("prefer_c0g", False)),
+                )
+
+            if tool_name == "slice_subcircuit":
+                topo = arguments.get("topology")
+                if not isinstance(topo, dict):
+                    return {"ok": False, "error": "topology must be a JSON object."}
+                return slice_subcircuit_topology(
+                    topology=topo,
+                    selected_primitive_ids=arguments.get("selected_primitive_ids"),
+                    target_net=arguments.get("target_net"),
+                    max_hops=int(arguments.get("max_hops", 2)),
+                )
+
+            if tool_name == "synthesize_datasheet_model":
+                res = synthesize_datasheet_model(
+                    model_name=str(arguments.get("model_name") or "CUSTOM_IC"),
+                    category=str(arguments.get("category") or "opamp"),
+                    specs=arguments.get("specs") or {},
+                    dll_override=self.dll_override,
+                    bin_override=self.bin_override,
+                )
+                if res.get("ok") and bool(arguments.get("inject_into_netlist", True)) and self.current_netlist.strip():
+                    lines = self.current_netlist.splitlines()
+                    while lines and lines[-1].strip().lower() == ".end":
+                        lines.pop()
+                    lines.extend(["", f"* Synthesized datasheet model: {res['model_name']}", res["spice_model"], ".end"])
+                    self.current_netlist = "\n".join(lines) + "\n"
+                return res
+
+            if tool_name == "compare_pcb_parasitics":
+                if not self.current_netlist.strip():
+                    return {"ok": False, "error": "No working netlist loaded."}
+                trace_specs = arguments.get("trace_specs") or []
+                output_node = arguments.get("output_node") or self.last_output_node or "out"
+                input_node = arguments.get("input_node") or self.last_input_node
+                res = compare_pre_post_layout(
+                    netlist=self.current_netlist,
+                    trace_specs=trace_specs,
+                    output_node=output_node,
+                    input_node=input_node,
+                    dll_override=self.dll_override,
+                    bin_override=self.bin_override,
+                )
+                return {k: v for k, v in res.items() if k not in ("pre_chart", "post_chart", "post_netlist")}
 
             return {"ok": False, "error": f"Unknown tool: {tool_name}"}
         except Exception as exc:

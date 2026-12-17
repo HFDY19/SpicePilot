@@ -227,6 +227,8 @@ class BomDiffRequest(BaseModel):
     initial_netlist: str
     final_netlist: str
     series: str = "E24"
+    soa_result: dict[str, Any] | None = None
+    rca_result: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +664,8 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
             initial_netlist=req.initial_netlist,
             final_netlist=req.final_netlist,
             series=req.series or "E24",
+            soa_result=req.soa_result,
+            rca_result=req.rca_result,
         )
 
     @app.post("/api/agent/stream")

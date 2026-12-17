@@ -365,9 +365,10 @@
             <div style="width:85px;"><label>线长 (mm)</label><input id="pcbLen" type="number" value="30" /></div>
             <div style="width:85px;"><label>线宽 (mm)</label><input id="pcbWid" type="number" step="0.05" value="0.35" /></div>
             <div style="width:70px;"><label>过孔数</label><input id="pcbVias" type="number" value="2" /></div>
+            <button id="btnReadPcbNet" class="btn btn-xs btn-amber" style="margin-top:14px;" title="调用嘉立创 PCB API 自动统计指定网络的实际走线长度、平均线宽与过孔数">📐 读取当前 PCB</button>
             <button id="btnRunPcb" class="btn btn-xs btn-primary" style="margin-top:14px;">🧲 Pre/Post-Layout 对比</button>
           </div>
-          <div id="pcbResultBox" class="log-box" style="max-height:145px;">输入关键功率/敏感网络走线参数（或由 PCB 走线估算），一键对比理想原理图 vs 含 PCB 寄生电感/电阻/电容后的波形振铃与压降。</div>
+          <div id="pcbResultBox" class="log-box" style="max-height:145px;">输入关键功率/敏感网络走线参数，或点击「📐 读取当前 PCB」自动采集嘉立创 PCB 真实线长与过孔数，一键对比理想原理图 vs 含 PCB 寄生参数后的波形变化。</div>
         </div>
 
         <div id="pane-models" class="tab-pane" style="overflow-y:auto;">
@@ -1001,6 +1002,9 @@
             appendLog("\n=== AI 工程诊断报告 ===\n" + state.lastReportMd);
             await runQuickSimulate(false);
             await refreshBomDiff();
+            if (Object.keys(state.specBounds || {}).length || $("goalInput").value.trim()) {
+              await runBoundaryAndRca();
+            }
           }
         }
       }
@@ -1018,6 +1022,8 @@
         initial_netlist: state.initialNetlist,
         final_netlist: state.currentNetlist,
         series: $("eSeriesSelect").value === "none" ? "E24" : $("eSeriesSelect").value,
+        soa_result: state.soaResult || null,
+        rca_result: state.rcaResult || null,
       }),
     });
     state.latestChanges = bom.changed_rows || [];
@@ -1114,12 +1120,15 @@
       const tbody = $("soaBody");
       tbody.innerHTML = "";
       for (const it of res.items || []) {
-        const cls = it.status === "FAIL" ? "tag-red" : (it.status === "WARNING" ? "tag-amber" : "tag-green");
+        const cls = it.status === "FAIL" ? "tag-red" : (it.status === "WARNING" ? "tag-amber" : (it.status === "INFO" ? "tag-cyan" : "tag-green"));
+        const pwrCell = it.kind === "L" && it.i_peak_a > 0
+          ? `${escHtml(it.i_peak_a.toFixed(2))} A pk`
+          : (it.p_avg_w > 0 ? `${escHtml((it.p_avg_w * 1000).toFixed(1))} mW` : "-");
         const tr = document.createElement("tr");
         tr.innerHTML = `
           <td><b>${escHtml(it.designator)}</b> (${escHtml(it.value)})</td>
           <td>${escHtml(it.v_peak_v)} V</td>
-          <td>${it.kind === "R" ? escHtml((it.p_avg_w * 1000).toFixed(1)) + " mW" : "-"}</td>
+          <td>${pwrCell}</td>
           <td>${it.dc_bias_eff_pct !== null && it.dc_bias_eff_pct !== undefined ? escHtml(it.dc_bias_eff_pct) + "%" : "-"}</td>
           <td><span class="tag ${cls}">${escHtml(it.status)}</span></td>
           <td style="font-size:11px;">${escHtml(it.diagnosis_zh)}</td>
@@ -1132,6 +1141,57 @@
       $("soaSummary").textContent = "SOA 审查失败：" + err.message;
     } finally {
       $("btnRunSoa").disabled = false;
+    }
+  }
+
+  // Read actual PCB trace length, width, and via count for target net via LCEDA Pro PCB API
+  async function readPcbTraceFromEda() {
+    const targetNet = ($("pcbNet").value || "").trim().toLowerCase();
+    if (!targetNet) {
+      $("pcbResultBox").textContent = "请先填写目标网络名（如 sw、vout、fb）。";
+      return;
+    }
+    if (!EDA || !EDA.pcb_PrimitiveLine) {
+      $("pcbResultBox").textContent = "当前未处于嘉立创 EDA PCB 编辑器环境（或在浏览器预览中），请手动填写走线线长/线宽/过孔数后点击「Pre/Post-Layout 对比」。";
+      return;
+    }
+    try {
+      const lines = (await EDA.pcb_PrimitiveLine.getAll?.()) || [];
+      const vias = (await EDA.pcb_PrimitiveVia?.getAll?.()) || [];
+      let totalMil = 0;
+      let widthSumMil = 0;
+      let segCount = 0;
+      for (const ln of lines) {
+        const lnet = String(ln.getState_Net?.() ?? ln.net ?? "").trim().toLowerCase();
+        if (lnet !== targetNet) continue;
+        const x1 = Number(ln.getState_StartX?.() ?? ln.startX ?? 0);
+        const y1 = Number(ln.getState_StartY?.() ?? ln.startY ?? 0);
+        const x2 = Number(ln.getState_EndX?.() ?? ln.endX ?? 0);
+        const y2 = Number(ln.getState_EndY?.() ?? ln.endY ?? 0);
+        const w = Number(ln.getState_LineWidth?.() ?? ln.lineWidth ?? 10);
+        totalMil += Math.hypot(x2 - x1, y2 - y1);
+        widthSumMil += w;
+        segCount += 1;
+      }
+      let viaCnt = 0;
+      for (const v of vias) {
+        const vnet = String(v.getState_Net?.() ?? v.net ?? "").trim().toLowerCase();
+        if (vnet === targetNet) viaCnt += 1;
+      }
+      if (segCount === 0 && viaCnt === 0) {
+        $("pcbResultBox").textContent = `当前打开的 PCB 文档中未找到网络 "${targetNet}" 的走线（请确认已切换至 PCB 文档且网络名一致，或手动输入估算参数）。`;
+        return;
+      }
+      // EasyEDA Pro internal PCB coordinate unit is typically mil (1 mil = 0.0254 mm)
+      const lenMm = Math.max(0.5, Number((totalMil * 0.0254).toFixed(2)));
+      const avgWidMm = segCount > 0 ? Math.max(0.08, Number(((widthSumMil / segCount) * 0.0254).toFixed(3))) : 0.25;
+      $("pcbLen").value = String(lenMm);
+      $("pcbWid").value = String(avgWidMm);
+      $("pcbVias").value = String(viaCnt);
+      $("pcbResultBox").textContent = `已从嘉立创 PCB 自动采集网络 "${targetNet}"：${segCount} 段走线总长 ${lenMm} mm、平均线宽 ${avgWidMm} mm、过孔 ${viaCnt} 个。点击「Pre/Post-Layout 对比」即可仿真寄生效应。`;
+      edaToast(`已采集 PCB 网络 ${targetNet}: ${lenMm}mm / ${viaCnt} 过孔`);
+    } catch (err) {
+      $("pcbResultBox").textContent = `读取当前 PCB 网络失败（请确认已打开 PCB 文档）：${err.message}；可手动填写走线参数直接对比。`;
     }
   }
 
@@ -1320,10 +1380,13 @@
   $("btnCaptureEda").addEventListener("click", () => captureCurrentSchematic(false));
   $("btnCaptureSlice").addEventListener("click", () => captureCurrentSchematic(true));
   $("caseSelect").addEventListener("change", (e) => loadCaseById(e.target.value));
-  // CRITICAL FIX: Editing one-sentence goal immediately invalidates cached specBounds/objectives so next run re-infers!
+  // CRITICAL FIX: Editing one-sentence goal or SPICE netlist immediately invalidates stale cached plans!
   $("goalInput").addEventListener("input", () => {
     state.specBounds = {};
     state.objectives = {};
+  });
+  $("netlistInput").addEventListener("input", () => {
+    state.tunableParams = [];
   });
   $("btnQuickSim").addEventListener("click", () => runQuickSimulate(false));
   $("btnFullAnalyze").addEventListener("click", runBoundaryAndRca);
@@ -1337,6 +1400,7 @@
     const h = state.soaResult.highlight_targets;
     highlightInSchematic(h.primitive_ids, h.nets, "SOA 风险器件 " + h.designators.join("/"));
   });
+  $("btnReadPcbNet").addEventListener("click", readPcbTraceFromEda);
   $("btnRunPcb").addEventListener("click", runPcbCompare);
   $("btnSynthModel").addEventListener("click", runSynthesizeModel);
   $("btnHighlightTop").addEventListener("click", () => {

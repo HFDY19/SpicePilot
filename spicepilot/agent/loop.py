@@ -21,13 +21,14 @@ Your workflow for EVERY circuit verification or parameter tuning task:
 2. When the user requests boundary verification, worst-case analysis, or root-cause localization (temperature / load / tolerance), call `analyze_boundaries_and_rca` with explicit `spec_bounds` to pinpoint root-cause components & critical network nodes BEFORE and/or AFTER tuning.
 3. Compare the measured baseline metrics against the user's design specification.
 4. Use circuit theory (e.g. f_c = 1/(2*pi*R*C), G = 1 + Rf/Rg, Butterworth Q = 0.7071, LC ripple ΔV = ΔI/(8*f*C) + ΔI*ESR) to calculate improved component values, or call `optimize_parameters` for multi-variable discrete E24/E96 optimization.
-5. When the user requests standard components (or in general for practical hardware design), use `snap_e_series` ("E24" or "E96") in `update_components` or check values with `match_e_series`.
+5. When the user requests standard components (or in general for practical hardware design), use `snap_e_series` ("E24" or "E96") in `update_components` or check 嘉立创 SMT 基础库 parts with `match_lcsc_basic` (zero extended feeder fee).
 6. Call `update_components` and then `simulate_circuit` again to verify the updated circuit quantitatively. Repeat until ALL design goals are satisfied within tolerance or you reach the step limit.
-7. Keep changes surgical and realistic (avoid absurd component values like 0.001 Ohm or 10 Farad unless explicitly needed).
-8. Once all target specifications are verified by ngspice, stop calling tools and present a concise, structured Chinese engineering report including:
+7. Before concluding, run `run_soa_check` on power/biased circuits (to catch over-power resistors, over-voltage capacitors, inductor saturation, or MLCC DC-bias loss) and `generate_bom_diff` (which automatically links SOA derating and temperature-RCA C0G upgrades to LCSC Basic Library part numbers). If requested, use `compare_pcb_parasitics` to evaluate layout trace impact or `synthesize_datasheet_model` for unmodeled ICs.
+8. Keep changes surgical and realistic (avoid absurd component values like 0.001 Ohm or 10 Farad unless explicitly needed).
+9. Once all target specifications are verified by ngspice, stop calling tools and present a concise, structured Chinese engineering report including:
    - 目标规格与最终达标结论（逐项对比：初始基线 vs 最终实测）
    - 极限温度 / 负载 / 容差边界与根因器件/节点分析（若已执行）
-   - 关键器件修改清单（原值 → 新值，注明标准系列）
+   - SOA 电热降额与立创 SMT 基础库选型清单（原值 → 新值，注明标准系列与立创编号）
    - 简明电路理论依据与工程注意事项
 """
 

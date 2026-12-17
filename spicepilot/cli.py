@@ -497,7 +497,30 @@ def agent(
                 )
             elif tname == "generate_bom_diff":
                 console.print(
-                    f"    [magenta]BOM Diff[/magenta]: modified={res.get('modified_count')}/{res.get('total_components')}"
+                    f"    [magenta]BOM Diff[/magenta]: modified={res.get('modified_count')}/{res.get('total_components')}, "
+                    f"basic={res.get('basic_library_coverage', '-')}"
+                )
+            elif tname == "run_soa_check":
+                console.print(
+                    f"    [magenta]SOA Check[/magenta]: status={res.get('overall_status')}, "
+                    f"fail={res.get('fail_count')}, warn={res.get('warning_count')}"
+                )
+            elif tname == "match_lcsc_basic":
+                console.print(
+                    f"    [magenta]LCSC Basic[/magenta]: {res.get('lcsc_part', '-')} "
+                    f"({res.get('spice_value', '')}, basic={res.get('basic_library')})"
+                )
+            elif tname == "compare_pcb_parasitics":
+                console.print(
+                    f"    [magenta]PCB Parasitics[/magenta]: {res.get('delta_summary_zh', '')}"
+                )
+            elif tname == "synthesize_datasheet_model":
+                console.print(
+                    f"    [magenta]Synth Model[/magenta]: {res.get('model_name')} ok={res.get('ok')}"
+                )
+            elif tname == "slice_subcircuit":
+                console.print(
+                    f"    [magenta]Slice[/magenta]: {res.get('included_count')}/{res.get('total_components')} components"
                 )
         elif etype == "error":
             console.print(f"[bold red]Agent Error:[/bold red] {ev.get('error')}")
@@ -1322,18 +1345,24 @@ def soa(
     t.add_column("Part", style="bold")
     t.add_column("Value")
     t.add_column("Vpeak (V)", justify="right")
-    t.add_column("Pavg (mW)", justify="right")
+    t.add_column("Pavg / Ipk", justify="right")
     t.add_column("Bias Eff%", justify="right")
     t.add_column("Status")
     t.add_column("Diagnosis")
     for it in res.get("items", []):
         st = it["status"]
-        style = "red" if st == "FAIL" else ("yellow" if st == "WARNING" else "green")
+        style = "red" if st == "FAIL" else ("yellow" if st == "WARNING" else ("cyan" if st == "INFO" else "green"))
+        if it["kind"] == "L" and it.get("i_peak_a", 0) > 0:
+            pwr_cell = f"{it['i_peak_a']:.2f}A pk"
+        elif it.get("p_avg_w", 0) > 0:
+            pwr_cell = f"{it['p_avg_w']*1000:.1f} mW"
+        else:
+            pwr_cell = "-"
         t.add_row(
             it["designator"],
             it["value"],
             f"{it['v_peak_v']:.3f}",
-            f"{it['p_avg_w']*1000:.1f}" if it["kind"] == "R" else "-",
+            pwr_cell,
             f"{it['dc_bias_eff_pct']}%" if it["dc_bias_eff_pct"] is not None else "-",
             f"[{style}]{st}[/{style}]",
             it["diagnosis_zh"],

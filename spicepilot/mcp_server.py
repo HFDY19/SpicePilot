@@ -23,24 +23,28 @@ from spicepilot.spice.boundary_rca import (
     search_failure_boundaries,
 )
 from spicepilot.spice.eda_bridge import generate_bom_diff, sanitize_eda_netlist
-from spicepilot.spice.lceda_topology import topology_to_spice
+from spicepilot.spice.lceda_topology import slice_subcircuit_topology, topology_to_spice
+from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
 from spicepilot.spice.metrics import extract_metrics
-from spicepilot.spice.model_library import resolve_and_complete_models
+from spicepilot.spice.model_library import resolve_and_complete_models, synthesize_datasheet_model
 from spicepilot.spice.parser import (
     nearest_e_series,
     parse_eng_value,
     update_netlist_values,
     validate_netlist,
 )
+from spicepilot.spice.pcb_parasitics import compare_pre_post_layout
 from spicepilot.spice.plotter import plot_simulation
+from spicepilot.spice.soa_stress import run_soa_derating_check
 from spicepilot.tools.registry import list_example_circuits, load_example_circuit
 
 mcp = _MCPServer(
     "SpicePilot",
     instructions=(
-        "Deterministic SPICE circuit simulation, static netlist verification, E12/E24/E96 standard "
-        "component snapping, Monte Carlo yield analysis, parameter sweeps, SciPy optimization, "
-        "EDA netlist sanitization, BOM ECO diff generation, and waveform plotting powered by ngspice."
+        "Deterministic SPICE circuit simulation, LCEDA Pro schematic topology parsing & subcircuit slicing, "
+        "model completion & datasheet synthesis, E12/E24/E96 + LCSC SMT Basic Library optimization, "
+        "Monte Carlo yield, extreme boundary & 3-axis RCA localization, SOA electrical/thermal derating checks, "
+        "PCB trace parasitics Pre/Post-Layout comparison, and reproducible project export powered by ngspice."
     ),
 )
 
@@ -385,6 +389,98 @@ def spice_export_reproducible(
         initial_netlist=initial_netlist,
         final_netlist=final_netlist,
         goal=goal,
+        output_node=output_node or "out",
+        input_node=input_node or None,
+    )
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_soa_check(
+    netlist: str,
+    max_v_ratio: float = 0.70,
+    max_p_ratio: float = 0.50,
+) -> str:
+    """Run hardware SOA electrical/thermal derating check (voltage, power, inductor Isat, diode/LDO dissipation, MLCC DC bias)."""
+    res = run_soa_derating_check(
+        netlist=netlist,
+        max_v_ratio=max_v_ratio,
+        max_p_ratio=max_p_ratio,
+    )
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_lcsc_match(
+    kind: str,
+    value_str: str,
+    min_voltage_v: float = 0.0,
+    min_power_w: float = 0.0,
+    prefer_c0g: bool = False,
+) -> str:
+    """Match a component to 嘉立创 SMT 基础库 (LCSC Basic Library, zero extended feeder fee) with optional voltage/power/C0G constraints."""
+    res = match_lcsc_basic_part(
+        kind=kind,
+        value_str=value_str,
+        min_voltage_v=min_voltage_v,
+        min_power_w=min_power_w,
+        prefer_c0g=prefer_c0g,
+    )
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_slice_topology(
+    topology_json: str,
+    selected_primitive_ids_json: str = "[]",
+    target_net: str = "",
+    max_hops: int = 2,
+) -> str:
+    """Slice a local analog/power subcircuit from a large multi-IC LCEDA Pro schematic by box selection or signal-net BFS."""
+    try:
+        topo = json.loads(topology_json)
+        sel_ids = json.loads(selected_primitive_ids_json) if selected_primitive_ids_json else []
+    except json.JSONDecodeError as exc:
+        return json.dumps({"ok": False, "error": f"Invalid JSON argument: {exc}"}, ensure_ascii=False)
+    res = slice_subcircuit_topology(
+        topology=topo,
+        selected_primitive_ids=sel_ids or None,
+        target_net=target_net or None,
+        max_hops=max_hops,
+    )
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_synthesize_model(
+    model_name: str,
+    category: str = "opamp",
+    specs_json: str = "{}",
+) -> str:
+    """Synthesize and ngspice-self-verify a parameterized SPICE macro-model from datasheet electrical specs (opamp/ldo/nmos/diode)."""
+    try:
+        specs = json.loads(specs_json) if specs_json else {}
+    except json.JSONDecodeError as exc:
+        return json.dumps({"ok": False, "error": f"Invalid specs_json: {exc}"}, ensure_ascii=False)
+    res = synthesize_datasheet_model(model_name=model_name, category=category, specs=specs)
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def spice_pcb_parasitics(
+    netlist: str,
+    trace_specs_json: str,
+    output_node: str = "out",
+    input_node: str = "",
+) -> str:
+    """Compare Pre-Layout vs Post-Layout SPICE waveforms by back-annotating microstrip PCB trace R/L/C parasitics onto target nets."""
+    try:
+        trace_specs = json.loads(trace_specs_json)
+    except json.JSONDecodeError as exc:
+        return json.dumps({"ok": False, "error": f"Invalid trace_specs_json: {exc}"}, ensure_ascii=False)
+    res = compare_pre_post_layout(
+        netlist=netlist,
+        trace_specs=trace_specs,
         output_node=output_node or "out",
         input_node=input_node or None,
     )

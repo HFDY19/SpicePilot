@@ -61,11 +61,11 @@ def test_three_lceda_schematic_cases_convert_and_simulate() -> None:
     m1 = extract_metrics(sim1, output_node=conv1["output_node"], input_node=conv1["input_node"])
     assert 150.0 <= m1["primary"]["f_3db_hz"] <= 195.0
 
-    # Case 2: LM358DR Non-Inverting Amp (auto-completes LM358)
+    # Case 2: LM358DR Non-Inverting Amp (auto-completes 5-pin rail-aware LM358_5P on +5V/GND)
     topo2 = load_lceda_file(LCEDA_DIR / "case2_lm358_amp_sch.json")
     conv2 = topology_to_spice(topo2, goal=topo2["default_goal"])
     assert conv2["ok"] is True
-    assert any(x["resolved_model"] == "LM358" for x in conv2["model_completion"]["models_injected"])
+    assert any(x["resolved_model"] == "LM358_5P" for x in conv2["model_completion"]["models_injected"])
     sim2 = run_spice_simulation(conv2["spice_netlist"])
     assert sim2.ok is True
     m2 = extract_metrics(sim2, output_node=conv2["output_node"], input_node=conv2["input_node"])
@@ -161,7 +161,7 @@ def test_lceda_bridge_fastapi_endpoints() -> None:
     assert r_parse.status_code == 200
     parsed = r_parse.json()
     assert parsed["ok"] is True
-    assert parsed["model_completion"]["models_injected"][0]["resolved_model"] == "LM358"
+    assert parsed["model_completion"]["models_injected"][0]["resolved_model"] == "LM358_5P"
 
 
 def test_step1_eda_values_pins_rails_and_unresolved_models() -> None:
@@ -408,5 +408,126 @@ def test_round2_dual_rail_10f_esch_slice_lcsc_soa_pcb_and_synth(monkeypatch, tmp
     assert client.get("/api/status", headers={"Origin": "null"}).status_code == 403
     assert client.get("/api/status", headers={"Origin": "null", "X-SpicePilot-Token": "tok-abc-999"}).status_code == 200
     assert client.post("/api/agent/stream", json={"netlist": rc_net, "goal": "test"}).status_code == 401
+
+
+def test_round3_5p_clipping_esym_soa_pcb_pm_lcsc_and_21_mcp_tools(tmp_path: Path) -> None:
+    import asyncio
+    from spicepilot.mcp_server import mcp
+    from spicepilot.spice import (
+        compare_pre_post_layout,
+        generate_bom_diff,
+        match_lcsc_basic_part,
+        run_soa_derating_check,
+    )
+    from spicepilot.tools.registry import SpiceToolRuntime, build_tool_definitions
+
+    # 1. Single-supply Case 2 activates LM358_5P and clips at Vcc-1.5V (~3.46V) & Vee+0.05V (~0.05V)
+    topo2 = load_lceda_file(LCEDA_DIR / "case2_lm358_amp_sch.json")
+    conv2 = topology_to_spice(topo2, goal=topo2["default_goal"])
+    assert any(x["resolved_model"] == "LM358_5P" for x in conv2["model_completion"]["models_injected"])
+    tuned2, _ = update_netlist_values(conv2["spice_netlist"], {"Rf": "91k", "Rg": "10k"})
+    clip_net = (
+        tuned2.replace("Vin vin 0 DC 0.15 AC 1", "Vin vin 0 SIN(0.2 0.3 1k)")
+        .replace(".ac dec 50 10 5meg", ".tran 10u 3m")
+    )
+    sim_clip = run_spice_simulation(clip_net)
+    assert sim_clip.ok is True
+    m_clip = extract_metrics(sim_clip, output_node="vout")["primary"]
+    assert 3.3 <= m_clip["v_peak_v"] <= 3.65
+    assert 0.0 <= m_clip["v_valley_v"] <= 0.12
+
+    # 2. .epro with SYMBOL/*.esym relative pin coordinates + 90-deg COMPONENT rotation
+    esym_r = "\n".join(
+        [
+            json.dumps(["PIN", "ep1", 1, 1, -10, 0, 10, 0]),
+            json.dumps(["ATTR", "ea1", "ep1", "NUMBER", "1"]),
+            json.dumps(["PIN", "ep2", 1, 1, 10, 0, 10, 180]),
+            json.dumps(["ATTR", "ea2", "ep2", "NUMBER", "2"]),
+        ]
+    )
+    esch_rot = "\n".join(
+        [
+            # R1 at (100, 100), rot=0 -> pins at (90,100) and (110,100)
+            json.dumps(["COMPONENT", "c_r1", "sym_r.esym", 100, 100, 0, 0]),
+            json.dumps(["ATTR", "a1", "c_r1", "Designator", "R1"]),
+            json.dumps(["ATTR", "a2", "c_r1", "Value", "1k"]),
+            # C1 at (110, 90), rot=90 -> (-10,0)->(0,-10)+(110,90)=(110,80); (10,0)->(0,10)+(110,90)=(110,100)
+            json.dumps(["COMPONENT", "c_c1", "sym_r.esym", 110, 90, 90, 0]),
+            json.dumps(["ATTR", "a3", "c_c1", "Designator", "C1"]),
+            json.dumps(["ATTR", "a4", "c_c1", "Value", "100n"]),
+            json.dumps(["NETLABEL", "nl1", "VIN", 90, 100]),
+            json.dumps(["NETLABEL", "nl2", "VOUT", 110, 100]),
+            json.dumps(["NETFLAG", "nf1", "GND", 110, 80]),
+        ]
+    )
+    epro_esym = tmp_path / "esym_rot.epro"
+    with zipfile.ZipFile(epro_esym, "w") as zf:
+        zf.writestr("SYMBOL/sym_r.esym", esym_r)
+        zf.writestr("SHEET/1/main.esch", esch_rot)
+    loaded_esym = load_lceda_file(epro_esym)
+    conv_esym = topology_to_spice(loaded_esym, goal="截止频率 1.5 kHz")
+    assert conv_esym["ok"] is True
+    assert "R1 vin vout 1k" in conv_esym["spice_netlist"]
+    assert "C1 0 vout 100n" in conv_esym["spice_netlist"] or "C1 vout 0 100n" in conv_esym["spice_netlist"]
+
+    # 3. SOA: Buck inductor Isat & diode conduction power + pure-AC INFO_AC_ONLY + steady window
+    topo3 = load_lceda_file(LCEDA_DIR / "case3_buck_filter_sch.json")
+    conv3 = topology_to_spice(topo3, goal=topo3["default_goal"])
+    soa3 = run_soa_derating_check(conv3["spice_netlist"], topology_map=conv3["component_map"])
+    assert soa3["steady_state_window"] == "last_40pct"
+    l1_soa = next(it for it in soa3["items"] if it["designator"] == "L1")
+    d1_soa = next(it for it in soa3["items"] if it["designator"] == "D1")
+    assert l1_soa["i_peak_a"] > 0.5 and l1_soa["i_rated_a"] is not None
+    assert d1_soa["p_avg_w"] > 0.05
+
+    rc_net = (ROOT / "examples" / "rc_lowpass.cir").read_text(encoding="utf-8")
+    soa_ac = run_soa_derating_check(rc_net)
+    assert soa_ac["overall_status"] == "INFO_AC_ONLY" and soa_ac["pure_ac_only"] is True
+
+    # 4. PCB parasitics splits downstream loads to post_node & measures load end regardless of line order
+    pcb_rc = compare_pre_post_layout(rc_net, [{"net": "out", "length_mm": 50.0, "width_mm": 0.25, "vias": 2}], output_node="out")
+    assert pcb_rc["ok"] is True
+    assert pcb_rc["post_output_node"] == "pcb_out_post1"
+    assert set(pcb_rc["parasitic_summary"][0]["downstream_components"]) == {"C1", "Rload"}
+
+    # 5. Closed-loop AC does NOT mislabel phase_margin_deg; loop_gain=True does
+    sim_ac2 = run_spice_simulation(conv2["spice_netlist"])
+    m_closed = extract_metrics(sim_ac2, output_node="vout", input_node="vin")["primary"]
+    m_open = extract_metrics(sim_ac2, output_node="vout", input_node="vin", loop_gain=True)["primary"]
+    assert m_closed["phase_margin_deg"] is None and m_closed["phase_at_0db_deg"] is not None
+    assert m_open["phase_margin_deg"] is not None and m_open["is_loop_gain"] is True
+
+    # 6. LCSC 3k typo fix, SOA/Temp-RCA BOM linkage (C0G + higher-W resistor), honest modified fee count
+    assert match_lcsc_basic_part("R", "3k")["lcsc_part"] == "C22976"
+    assert match_lcsc_basic_part("R", "3.3k")["lcsc_part"] == "C22978"
+    topo1 = load_lceda_file(LCEDA_DIR / "case1_rc_filter_sch.json")
+    conv1 = topology_to_spice(topo1, goal=topo1["default_goal"])
+    tuned1, _ = update_netlist_values(conv1["spice_netlist"], {"R1": "1.6k"})
+    b1 = search_failure_boundaries(tuned1, topo1["spec_bounds"], output_node="vout", input_node="vin")
+    rca1 = localize_root_cause(tuned1, b1, topo1["spec_bounds"], topology_map=conv1["component_map"])
+    bom_unchanged = generate_bom_diff(conv1["spice_netlist"], conv1["spice_netlist"], series="E24")
+    assert bom_unchanged["estimated_extended_fee_saved_cny"] == 0.0
+    bom1 = generate_bom_diff(conv1["spice_netlist"], tuned1, series="E24", rca_result=rca1)
+    c1_row = next(r for r in bom1["rows"] if r["designator"] == "C1")
+    assert c1_row["dielectric"] == "C0G" and "温漂RCA推荐升级C0G" in c1_row["procurement_note"]
+    assert bom1["estimated_extended_fee_saved_cny"] == 20.0
+
+    # 7. Agent 16 tools + MCP 21 tools sync verification
+    assert len(build_tool_definitions()) == 16
+    rt = SpiceToolRuntime(initial_netlist=conv3["spice_netlist"])
+    rt_soa = rt.execute("run_soa_check", {})
+    assert rt_soa["ok"] is True and rt.last_soa_result is not None
+    rt_lcsc = rt.execute("match_lcsc_basic", {"kind": "R", "value_str": "3k"})
+    assert rt_lcsc["lcsc_part"] == "C22976"
+
+    async def _list_mcp_names() -> list[str]:
+        if hasattr(mcp, "list_tools"):
+            return [t.name for t in await mcp.list_tools()]
+        return list(mcp._tool_manager._tools.keys())
+
+    mcp_names = asyncio.run(_list_mcp_names())
+    assert len(mcp_names) == 21
+    assert {"spice_soa_check", "spice_lcsc_match", "spice_slice_topology", "spice_synthesize_model", "spice_pcb_parasitics"}.issubset(set(mcp_names))
+
 
 
