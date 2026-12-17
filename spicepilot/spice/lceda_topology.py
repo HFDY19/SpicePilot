@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import re
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from spicepilot.spice.model_library import resolve_and_complete_models
+from spicepilot.spice.model_library import MODEL_LIBRARY, match_model_name, resolve_and_complete_models
 from spicepilot.spice.parser import format_eng_value, parse_eng_value, parse_netlist
 
 GROUND_NET_ALIASES = {"0", "GND", "AGND", "DGND", "PGND", "VSS", "VSS_GND", "EARTH", "COM"}
@@ -20,9 +21,12 @@ POWER_RAIL_PATTERNS: list[tuple[re.Pattern[str], float]] = [
     (re.compile(r"^(?:\+?5V(?:_.*)?|VBUS|VCC_5V)$", re.IGNORECASE), 5.0),
     (re.compile(r"^(?:\+?3V3|\+?3\.3V|VDD_3V3)$", re.IGNORECASE), 3.3),
     (re.compile(r"^(?:\+?1V8|\+?1\.8V)$", re.IGNORECASE), 1.8),
+    (re.compile(r"^-24V(?:_.*)?$", re.IGNORECASE), -24.0),
     (re.compile(r"^-15V(?:_.*)?$", re.IGNORECASE), -15.0),
     (re.compile(r"^-12V(?:_.*)?$", re.IGNORECASE), -12.0),
+    (re.compile(r"^-9V(?:_.*)?$", re.IGNORECASE), -9.0),
     (re.compile(r"^-5V(?:_.*)?$", re.IGNORECASE), -5.0),
+    (re.compile(r"^(?:-3V3|-3\.3V)(?:_.*)?$", re.IGNORECASE), -3.3),
     (re.compile(r"^(?:VCC|VDD|\+VCC|\+VDD)$", re.IGNORECASE), 5.0),
     (re.compile(r"^(?:VEE|-VCC|-VDD)$", re.IGNORECASE), -5.0),
 ]
@@ -30,8 +34,35 @@ POWER_RAIL_PATTERNS: list[tuple[re.Pattern[str], float]] = [
 # Designator prefixes that represent non-SPICE mechanical/connector symbols
 _SKIP_PREFIXES = ("CN", "CON", "J", "P", "H", "MNT", "FID", "TP", "MK", "MH", "NT", "BT_HOLDER")
 
+# Digital / MCU / memory IC patterns used when slicing analog/power subcircuits from large boards
+_DIGITAL_IC_PATTERNS = re.compile(
+    r"(?:STM32|GD32|ESP32|ESP8266|RP2040|ATMEGA|ATTINY|NRF5[12]|CH32|CH340|CP210|FT232|"
+    r"MSP430|PIC1[68]|PIC32|LPC1[78]|SAMD21|TMS320|FPGA|CPLD|ICE40|W25Q|AT24C|CAT24|"
+    r"74HC|74LVC|74AHC|SN74|CD40|MCU|MPU|CPU|SDRAM|SRAM|EEPROM|FLASH|LAN87|W5500)",
+    re.IGNORECASE,
+)
+
 # European RKM notation: 4K7 -> 4.7k, 2R2 -> 2.2, 1M5 -> 1.5meg, 3u3 -> 3.3u, 1n5 -> 1.5n
 _RKM_RE = re.compile(r"^(\d+)([RrKkMmUuNnPp])(\d+)$")
+
+# Multi-unit Op-Amp pin classification patterns
+_OPAMP_INP_RE = re.compile(
+    r"^(?:(?P<u1>[1-4A-D])_?)?(?:IN|NONINV)(?P<u2>[1-4A-D])?\+$|"
+    r"^\+(?:IN|NONINV)(?P<u3>[1-4A-D])?$|"
+    r"^(?:(?P<u4>[1-4A-D])_?)?(?:INP|VP)(?P<u5>[1-4A-D])?$|"
+    r"^(?P<u6>[1-4A-D])?\+$"
+)
+_OPAMP_INN_RE = re.compile(
+    r"^(?:(?P<u1>[1-4A-D])_?)?(?:IN|INV)(?P<u2>[1-4A-D])?-$|"
+    r"^-(?:IN|INV)(?P<u3>[1-4A-D])?$|"
+    r"^(?:(?P<u4>[1-4A-D])_?)?(?:INN|VN)(?P<u5>[1-4A-D])?$|"
+    r"^(?P<u6>[1-4A-D])?-$"
+)
+_OPAMP_OUT_RE = re.compile(
+    r"^(?:(?P<u1>[1-4A-D])_?)?(?:OUT|VOUT|OUTPUT|VO)(?:_?(?P<u2>[1-4A-D]))?$"
+)
+_OPAMP_VPOS_NAMES = {"V+", "VCC", "VDD", "VCC+", "VS+", "+VS", "VPLUS", "VPWR", "VPOS", "+VCC", "+VDD", "AVCC", "AVDD"}
+_OPAMP_VNEG_NAMES = {"V-", "VEE", "VSS", "VCC-", "VS-", "-VS", "VMINUS", "VNEG", "-VCC", "-VDD", "AVSS"}
 
 
 def _sanitize_node(net: str | None) -> str:
@@ -40,10 +71,19 @@ def _sanitize_node(net: str | None) -> str:
     raw = str(net).strip()
     if raw.upper() in GROUND_NET_ALIASES:
         return "0"
-    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", raw)
-    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
-    # SPICE node names starting with a digit are legal, but prefixing power nets like 5v -> p5v avoids ambiguity
-    return cleaned.lower() or "n_unnamed"
+    prefix = ""
+    body = raw
+    if body.startswith("-"):
+        prefix = "neg"
+        body = body[1:].strip()
+    elif body.startswith("+"):
+        prefix = "pos"
+        body = body[1:].strip()
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", body)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_").lower()
+    if prefix:
+        return f"{prefix}{cleaned}" if cleaned else f"{prefix}_unnamed"
+    return cleaned or "n_unnamed"
 
 
 def _is_skipped_designator(designator: str, device_type: str = "") -> bool:
@@ -140,11 +180,14 @@ def clean_eda_value(raw: str, kind: str = "R") -> str:
             return f"{int_part}.{frac_part}m"
         return f"{int_part}.{frac_part}{letter.lower()}"
 
-    # 2. Standard number + suffix + optional unit (F, H, V, A)
+    # 2. Standard number + suffix + optional unit (F, H, V, A, R)
+    # Note: case-sensitive for F/f and M/m so standalone uppercase 'F' (e.g. '10F', '0.47F')
+    # means Farads (no femto suffix), whereas lowercase 'f' or 'fF' means femto (1e-15).
     m = re.match(
-        r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(meg|t|g|k|m|u|n|p|f)?([FfHhVvAaRr])?$",
+        r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*"
+        r"([Mm][Ee][Gg]|[TtGgKkMmUuNnPp]|f(?=F?$|f?$))?"
+        r"([FfHhVvAaRr])?$",
         core,
-        re.IGNORECASE,
     )
     if m:
         num = m.group(1)
@@ -182,15 +225,426 @@ def _infer_analysis_mode(goal: str, components: list[dict[str, Any]], explicit: 
     return "ac"
 
 
+def _is_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _extract_xy_and_tokens(items: list[Any]) -> tuple[tuple[float, float] | None, list[str]]:
+    """Extract the first consecutive numeric (x, y) coordinate pair and remaining string/scalar tokens."""
+    xy: tuple[float, float] | None = None
+    xy_idx: set[int] = set()
+    for i in range(len(items) - 1):
+        if _is_number(items[i]) and _is_number(items[i + 1]):
+            xy = (float(items[i]), float(items[i + 1]))
+            xy_idx = {i, i + 1}
+            break
+    tokens: list[str] = []
+    for i, item in enumerate(items):
+        if i in xy_idx or isinstance(item, (dict, list)) or item is None:
+            continue
+        if isinstance(item, str):
+            s = item.strip()
+            if s:
+                tokens.append(s)
+        elif _is_number(item) and xy is not None and i < min(xy_idx):
+            # Single numeric pin number before (x, y) coordinates
+            tokens.append(str(int(item) if float(item).is_integer() else item))
+    return xy, tokens
+
+
+def _extract_wire_segments(rec: list[Any]) -> tuple[list[tuple[tuple[float, float], tuple[float, float]]], str]:
+    """Extract geometric line segments and optional explicit net name from an .esch WIRE record."""
+    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    explicit_net = ""
+
+    def _add_polyline(coords: list[float]) -> None:
+        pts = [(float(coords[i]), float(coords[i + 1])) for i in range(0, len(coords) - 1, 2)]
+        for a, b in zip(pts, pts[1:]):
+            segments.append((a, b))
+
+    def _consume_list(obj: list[Any]) -> None:
+        if not obj:
+            return
+        if all(_is_number(x) for x in obj) and len(obj) >= 4:
+            _add_polyline([float(x) for x in obj])
+            return
+        if all(isinstance(x, list) and len(x) == 2 and all(_is_number(v) for v in x) for x in obj) and len(obj) >= 2:
+            pts = [(float(p[0]), float(p[1])) for p in obj]
+            for a, b in zip(pts, pts[1:]):
+                segments.append((a, b))
+            return
+        for sub in obj:
+            if isinstance(sub, list):
+                _consume_list(sub)
+
+    flat_nums: list[float] = []
+    for item in rec[2:]:
+        if isinstance(item, list):
+            _consume_list(item)
+        elif isinstance(item, dict):
+            if item.get("net"):
+                explicit_net = str(item["net"]).strip()
+            if isinstance(item.get("points"), list):
+                _consume_list(item["points"])
+        elif _is_number(item):
+            flat_nums.append(float(item))
+        elif isinstance(item, str) and item.strip() and not explicit_net:
+            cand = item.strip()
+            if not cand.startswith("#") and cand.lower() not in ("solid", "dashed", "wire"):
+                explicit_net = cand
+
+    if not segments and len(flat_nums) >= 4:
+        _add_polyline(flat_nums)
+
+    return segments, explicit_net
+
+
+def _point_on_segment(
+    pt: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+    tol: float = 0.5,
+) -> bool:
+    px, py = pt
+    ax, ay = a
+    bx, by = b
+    if px < min(ax, bx) - tol or px > max(ax, bx) + tol:
+        return False
+    if py < min(ay, by) - tol or py > max(ay, by) + tol:
+        return False
+    dx = bx - ax
+    dy = by - ay
+    seg_len = (dx * dx + dy * dy) ** 0.5
+    if seg_len < 1e-9:
+        return ((px - ax) ** 2 + (py - ay) ** 2) ** 0.5 <= tol
+    dist = abs(dy * px - dx * py + bx * ay - by * ax) / seg_len
+    return dist <= tol
+
+
+def _parse_esch_jsonl(text: str, document_name: str = "schematic.esch") -> dict[str, Any]:
+    """Parse native EasyEDA Pro plaintext JSON-Lines (.esch) schematic records into uniform topology."""
+    components: dict[str, dict[str, Any]] = {}
+    pins: dict[str, dict[str, Any]] = {}
+    netflags: dict[str, dict[str, Any]] = {}
+    wires: dict[str, dict[str, Any]] = {}
+    attrs: list[tuple[str, str, str]] = []
+    last_comp_id: str | None = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("["):
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(rec, list) or len(rec) < 2:
+            continue
+
+        rtype = str(rec[0]).strip().upper()
+        if rtype == "COMPONENT":
+            comp_id = str(rec[1]).strip()
+            last_comp_id = comp_id
+            comp_rec: dict[str, Any] = {
+                "primitiveId": comp_id,
+                "designator": "",
+                "name": "",
+                "value": "",
+                "manufacturerPart": "",
+                "lcscPart": "",
+                "deviceType": "",
+                "otherProperty": {},
+                "pins": [],
+                "xy": None,
+            }
+            for item in rec[2:]:
+                if isinstance(item, dict):
+                    for k, v in item.items():
+                        kl = str(k).lower()
+                        if kl in ("designator", "ref", "refdes"):
+                            comp_rec["designator"] = str(v).strip()
+                        elif kl == "value":
+                            comp_rec["value"] = str(v).strip()
+                        elif kl == "name":
+                            comp_rec["name"] = str(v).strip()
+                        elif kl in ("manufacturerpart", "manufacturer part", "mpn"):
+                            comp_rec["manufacturerPart"] = str(v).strip()
+                        elif kl in ("lcscpart", "lcsc part", "supplier part"):
+                            comp_rec["lcscPart"] = str(v).strip()
+                        elif kl in ("devicetype", "spiceprefix"):
+                            comp_rec["deviceType"] = str(v).strip()
+                        elif kl == "otherproperty" and isinstance(v, dict):
+                            comp_rec["otherProperty"].update(v)
+                        elif kl == "pins" and isinstance(v, list):
+                            comp_rec["pins"].extend(v)
+                        else:
+                            comp_rec["otherProperty"][str(k)] = v
+            xy, tokens = _extract_xy_and_tokens(rec[2:])
+            comp_rec["xy"] = xy
+            # Heuristic fallback if symbol name is inline (e.g. ["COMPONENT", "e1", "R1", "10k", 100, 200])
+            if tokens and not comp_rec["designator"]:
+                if len(tokens) >= 2 and re.match(r"^[A-Za-z]{1,4}\d+[A-Za-z]?$", tokens[0]):
+                    comp_rec["designator"] = tokens[0]
+                    if not comp_rec["value"]:
+                        comp_rec["value"] = tokens[1]
+                elif len(tokens) == 1 and not re.match(r"^[0-9a-fA-F\-]{16,}$", tokens[0]):
+                    comp_rec["name"] = comp_rec["name"] or tokens[0]
+            components[comp_id] = comp_rec
+
+        elif rtype == "PIN":
+            pin_id = str(rec[1]).strip()
+            dict_payload = next((x for x in rec[2:] if isinstance(x, dict)), None)
+            if dict_payload is not None:
+                parent_id = str(
+                    dict_payload.get("parent")
+                    or dict_payload.get("componentId")
+                    or (rec[2] if len(rec) >= 3 and str(rec[2]) in components else last_comp_id)
+                    or ""
+                ).strip()
+                px = dict_payload.get("x")
+                py = dict_payload.get("y")
+                xy = (float(px), float(py)) if _is_number(px) and _is_number(py) else None
+                pins[pin_id] = {
+                    "id": pin_id,
+                    "parent_id": parent_id,
+                    "pinNumber": str(dict_payload.get("pinNumber") or dict_payload.get("number") or ""),
+                    "pinName": str(dict_payload.get("pinName") or dict_payload.get("name") or ""),
+                    "net": str(dict_payload.get("net") or "").strip(),
+                    "xy": xy,
+                }
+            else:
+                if len(rec) >= 3 and str(rec[2]).strip() in components:
+                    parent_id = str(rec[2]).strip()
+                    rest = rec[3:]
+                elif len(rec) >= 4 and str(rec[3]).strip() in components:
+                    parent_id = str(rec[3]).strip()
+                    rest = rec[4:]
+                else:
+                    parent_id = last_comp_id or ""
+                    rest = rec[2:]
+                xy, tokens = _extract_xy_and_tokens(rest)
+                pin_num = tokens[0] if len(tokens) >= 1 else ""
+                pin_name = tokens[1] if len(tokens) >= 2 else pin_num
+                pin_net = tokens[2] if len(tokens) >= 3 else ""
+                pins[pin_id] = {
+                    "id": pin_id,
+                    "parent_id": parent_id,
+                    "pinNumber": pin_num,
+                    "pinName": pin_name,
+                    "net": pin_net,
+                    "xy": xy,
+                }
+
+        elif rtype in ("NETFLAG", "NETPORT", "NETLABEL"):
+            nf_id = str(rec[1]).strip()
+            dict_payload = next((x for x in rec[2:] if isinstance(x, dict)), None)
+            xy, tokens = _extract_xy_and_tokens(rec[2:])
+            net_name = ""
+            if dict_payload is not None:
+                net_name = str(dict_payload.get("net") or dict_payload.get("name") or "").strip()
+                if xy is None and _is_number(dict_payload.get("x")) and _is_number(dict_payload.get("y")):
+                    xy = (float(dict_payload["x"]), float(dict_payload["y"]))
+            if not net_name:
+                for tok in tokens:
+                    tl = tok.lower()
+                    if tl in ("ground", "gnd_flag"):
+                        net_name = "GND"
+                        break
+                    if tl not in ("power", "netport", "netflag", "netlabel", "flag", "in", "out", "bi"):
+                        net_name = tok
+                        break
+            netflags[nf_id] = {"id": nf_id, "net": net_name, "xy": xy}
+
+        elif rtype == "WIRE":
+            wire_id = str(rec[1]).strip()
+            segs, explicit_net = _extract_wire_segments(rec)
+            wires[wire_id] = {"id": wire_id, "segments": segs, "net": explicit_net}
+
+        elif rtype == "ATTR":
+            if len(rec) >= 5:
+                parent_id = str(rec[2]).strip()
+                key = str(rec[3]).strip()
+                val = str(rec[4]).strip() if rec[4] is not None else ""
+                attrs.append((parent_id, key, val))
+            elif len(rec) == 4:
+                parent_id = str(rec[1]).strip()
+                key = str(rec[2]).strip()
+                val = str(rec[3]).strip() if rec[3] is not None else ""
+                attrs.append((parent_id, key, val))
+
+    # Apply ATTR records to components, pins, netflags, and wires
+    for parent_id, key, val in attrs:
+        kl = key.strip().lower()
+        if parent_id in components:
+            c = components[parent_id]
+            c["otherProperty"][key] = val
+            if kl in ("designator", "ref", "refdes"):
+                c["designator"] = val
+            elif kl == "value":
+                c["value"] = val
+            elif kl == "name":
+                c["name"] = val
+            elif kl in ("manufacturer part", "manufacturerpart", "mpn"):
+                c["manufacturerPart"] = val
+            elif kl in ("supplier part", "lcsc part", "lcscpart", "lcsc"):
+                c["lcscPart"] = val
+            elif kl in ("devicetype", "spiceprefix", "spice prefix"):
+                c["deviceType"] = val
+        elif parent_id in pins:
+            p = pins[parent_id]
+            if kl in ("number", "pin number", "pinnumber"):
+                p["pinNumber"] = val
+            elif kl in ("name", "pin name", "pinname"):
+                p["pinName"] = val
+            elif kl in ("net", "netname"):
+                p["net"] = val
+        elif parent_id in netflags:
+            if kl in ("net", "name", "value", "netname"):
+                netflags[parent_id]["net"] = val
+        elif parent_id in wires:
+            if kl in ("net", "name", "netname"):
+                wires[parent_id]["net"] = val
+
+    # Union-Find over quantized geometric points to resolve wire + netflag connectivity
+    def _qpt(pt: tuple[float, float]) -> tuple[float, float]:
+        return (round(pt[0], 2), round(pt[1], 2))
+
+    uf_parent: dict[tuple[float, float], tuple[float, float]] = {}
+
+    def _find(x: tuple[float, float]) -> tuple[float, float]:
+        uf_parent.setdefault(x, x)
+        while uf_parent[x] != x:
+            uf_parent[x] = uf_parent[uf_parent[x]]
+            x = uf_parent[x]
+        return x
+
+    def _union(a: tuple[float, float], b: tuple[float, float]) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            uf_parent[rb] = ra
+
+    all_segments: list[tuple[tuple[float, float], tuple[float, float], str]] = []
+    for w in wires.values():
+        wnet = w.get("net", "")
+        for a, b in w["segments"]:
+            qa, qb = _qpt(a), _qpt(b)
+            _union(qa, qb)
+            all_segments.append((qa, qb, wnet))
+
+    # Collect all pin & netflag points and snap T-junctions onto wire segments
+    all_points: list[tuple[float, float]] = []
+    for p in pins.values():
+        if p["xy"] is not None:
+            qp = _qpt(p["xy"])
+            _find(qp)
+            all_points.append(qp)
+    for nf in netflags.values():
+        if nf["xy"] is not None:
+            qp = _qpt(nf["xy"])
+            _find(qp)
+            all_points.append(qp)
+
+    for pt in all_points:
+        for a, b, _wnet in all_segments:
+            if _point_on_segment(pt, a, b):
+                _union(pt, a)
+
+    # Also merge intersecting/touching wire endpoints onto other wire segments (T-junctions between wires)
+    wire_endpoints = list({pt for a, b, _ in all_segments for pt in (a, b)})
+    for pt in wire_endpoints:
+        for a, b, _wnet in all_segments:
+            if pt != a and pt != b and _point_on_segment(pt, a, b):
+                _union(pt, a)
+
+    # Gather candidate net labels per connected geometric group
+    root_labels: dict[tuple[float, float], list[str]] = {}
+    for nf in netflags.values():
+        if nf["xy"] is not None and nf.get("net"):
+            root = _find(_qpt(nf["xy"]))
+            root_labels.setdefault(root, []).append(nf["net"])
+    for a, _b, wnet in all_segments:
+        if wnet:
+            root = _find(a)
+            root_labels.setdefault(root, []).append(wnet)
+    for p in pins.values():
+        if p["xy"] is not None and p.get("net"):
+            root = _find(_qpt(p["xy"]))
+            root_labels.setdefault(root, []).append(p["net"])
+
+    def _choose_net_label(labels: list[str]) -> str:
+        # Prefer explicit ground, then power rail, then first explicit net name
+        for lb in labels:
+            if lb.strip().upper() in GROUND_NET_ALIASES:
+                return lb.strip()
+        for lb in labels:
+            if any(pat.match(lb.strip()) for pat, _v in POWER_RAIL_PATTERNS):
+                return lb.strip()
+        return labels[0].strip()
+
+    # Count pins per geometric root so unnamed multi-pin nets get deterministic names N$1, N$2, ...
+    root_pin_count: dict[tuple[float, float], int] = {}
+    for p in pins.values():
+        if p["xy"] is not None:
+            r = _find(_qpt(p["xy"]))
+            root_pin_count[r] = root_pin_count.get(r, 0) + 1
+
+    root_to_net: dict[tuple[float, float], str] = {}
+    auto_idx = 1
+    for root in sorted(uf_parent.keys()):
+        r = _find(root)
+        if r in root_to_net:
+            continue
+        if r in root_labels and root_labels[r]:
+            root_to_net[r] = _choose_net_label(root_labels[r])
+        elif root_pin_count.get(r, 0) >= 2:
+            root_to_net[r] = f"N${auto_idx}"
+            auto_idx += 1
+
+    # Attach pins to their parent components with resolved nets
+    for p in pins.values():
+        pid = p.get("parent_id", "")
+        if pid not in components:
+            continue
+        resolved_net = p.get("net", "")
+        if not resolved_net and p["xy"] is not None:
+            resolved_net = root_to_net.get(_find(_qpt(p["xy"])), "")
+        components[pid]["pins"].append(
+            {
+                "pinNumber": p["pinNumber"] or str(len(components[pid]["pins"]) + 1),
+                "pinName": p["pinName"] or p["pinNumber"] or str(len(components[pid]["pins"]) + 1),
+                "net": resolved_net,
+            }
+        )
+
+    comp_list: list[dict[str, Any]] = []
+    for c in components.values():
+        if not c["designator"] and not c["pins"]:
+            continue
+        c.pop("xy", None)
+        if not c["designator"]:
+            c["designator"] = c["primitiveId"]
+        if not c["value"]:
+            c["value"] = c["name"] or c["manufacturerPart"]
+        comp_list.append(c)
+
+    return {
+        "source": "lceda_pro_esch",
+        "document_name": document_name,
+        "components": comp_list,
+    }
+
+
 def load_lceda_file(file_path: str | Path) -> dict[str, Any]:
-    """Load LCEDA Pro schematic topology from JSON or .epro archive."""
+    """Load LCEDA Pro schematic topology from JSON, native .esch JSON-Lines, or .epro archive."""
     path = Path(file_path)
     if not path.is_file():
         raise FileNotFoundError(f"LCEDA schematic file not found: {path}")
 
     if path.suffix.lower() == ".epro" or zipfile.is_zipfile(path):
         with zipfile.ZipFile(path, "r") as zf:
-            for cand in zf.namelist():
+            names = zf.namelist()
+            # 1. Check exported JSON topology inside archive
+            for cand in names:
                 if cand.lower().endswith(".json"):
                     try:
                         data = json.loads(zf.read(cand).decode("utf-8", errors="replace"))
@@ -199,12 +653,39 @@ def load_lceda_file(file_path: str | Path) -> dict[str, Any]:
                             return data
                     except Exception:
                         continue
+
+            # 2. Parse native EasyEDA Pro SHEET/*/*.esch (or any *.esch) JSON-Lines schematic sheets
+            esch_files = [n for n in names if n.lower().endswith(".esch") and not n.endswith("/")]
+            # Prioritize SHEET/*/*.esch first
+            esch_files.sort(key=lambda n: (0 if n.upper().startswith("SHEET/") else 1, n))
+            if esch_files:
+                merged_components: list[dict[str, Any]] = []
+                parsed_sheets: list[str] = []
+                for ef in esch_files:
+                    text = zf.read(ef).decode("utf-8", errors="replace")
+                    parsed = _parse_esch_jsonl(text, document_name=ef)
+                    if parsed.get("components"):
+                        merged_components.extend(parsed["components"])
+                        parsed_sheets.append(ef)
+                if merged_components:
+                    return {
+                        "source": "lceda_pro_epro",
+                        "document_name": path.name,
+                        "sheets": parsed_sheets,
+                        "components": merged_components,
+                    }
+
         raise ValueError(
-            f"Archive '{path.name}' does not contain a readable JSON topology. "
+            f"Archive '{path.name}' does not contain a readable JSON or .esch topology. "
             "Use the SpicePilot LCEDA Pro (.eext) extension to capture schematic topology directly."
         )
 
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    stripped = raw_text.lstrip()
+    if path.suffix.lower() == ".esch" and not stripped.startswith("{"):
+        return _parse_esch_jsonl(raw_text, document_name=path.name)
+
+    raw = json.loads(raw_text)
     if not isinstance(raw, dict):
         raise ValueError("LCEDA topology JSON must be an object.")
     raw.setdefault("document_name", path.name)
@@ -264,6 +745,302 @@ def _normalize_topology_components(topology: dict[str, Any]) -> list[dict[str, A
     return []
 
 
+def _is_power_rail_net(raw_net: str) -> bool:
+    s = str(raw_net or "").strip()
+    if not s:
+        return False
+    if s.upper() in GROUND_NET_ALIASES:
+        return True
+    return any(pat.match(s) for pat, _v in POWER_RAIL_PATTERNS)
+
+
+def _is_digital_or_mcu_ic(comp: dict[str, Any]) -> bool:
+    """Detect digital/MCU/memory ICs that should form boundary ports rather than enter analog BFS."""
+    des = str(comp.get("designator") or "").strip().upper()
+    kind = _infer_kind(des, str(comp.get("deviceType") or ""), str(comp.get("value") or ""))
+    if kind != "X":
+        return False
+    pins = comp.get("pins") or []
+    blob = " ".join(
+        str(comp.get(k) or "") for k in ("designator", "name", "value", "manufacturerPart")
+    )
+    if _DIGITAL_IC_PATTERNS.search(blob):
+        return True
+    # High pin-count ICs (> 14 pins) without explicit op-amp/analog names are typically MCUs/digital ICs
+    if len(pins) > 14 and not re.search(r"(?:OPAMP|LM358|LM324|TL07|NE553|OPA|INA|AD8|AD6|LTC)", blob, re.IGNORECASE):
+        return True
+    return False
+
+
+def slice_subcircuit_topology(
+    topology: dict[str, Any],
+    selected_primitive_ids: list[str] | None = None,
+    target_net: str | None = None,
+    max_hops: int = 2,
+) -> dict[str, Any]:
+    """Extract a clean local analog/power subcircuit from a large multi-IC board schematic.
+
+    Supports two modes:
+    1. User box-selection (`selected_primitive_ids`): keeps exactly the selected components.
+    2. Signal-net BFS (`target_net`, `max_hops`): expands hop-by-hop across non-power signal nets
+       while stopping at digital/MCU ICs so the entire MCU is never dragged into analog simulation.
+
+    Boundary nets shared between included and excluded components are tagged as `boundary_ports`
+    so downstream `topology_to_spice()` treats them cleanly as input/load ports.
+    """
+    doc_name = str(topology.get("document_name") or topology.get("title") or "LCEDA_Schematic")
+    raw_comps = _normalize_topology_components(topology)
+    if not raw_comps:
+        return {
+            "ok": False,
+            "error": "原理图拓扑中未检测到任何器件（components 为空）。",
+            "components": [],
+            "boundary_ports": [],
+        }
+
+    # Index components and their nets
+    comp_entries: list[dict[str, Any]] = []
+    net_to_indices: dict[str, list[int]] = {}
+    snet_to_raw: dict[str, str] = {}
+    power_snets: set[str] = set()
+
+    for idx, comp in enumerate(raw_comps):
+        prim_id = str(comp.get("primitiveId") or f"sim_{comp.get('designator') or idx}").strip()
+        des = str(comp.get("designator") or "").strip()
+        pins = comp.get("pins") or []
+        comp_snets: set[str] = set()
+        signal_snets: set[str] = set()
+        for p in pins:
+            raw_net = str(p.get("net") or "").strip()
+            snet = _sanitize_node(raw_net)
+            if snet in ("0", "NC"):
+                continue
+            comp_snets.add(snet)
+            snet_to_raw.setdefault(snet, raw_net)
+            if _is_power_rail_net(raw_net):
+                power_snets.add(snet)
+            else:
+                signal_snets.add(snet)
+            net_to_indices.setdefault(snet, [])
+            if idx not in net_to_indices[snet]:
+                net_to_indices[snet].append(idx)
+
+        comp_entries.append(
+            {
+                "idx": idx,
+                "comp": comp,
+                "primitiveId": prim_id,
+                "designator": des,
+                "all_snets": comp_snets,
+                "signal_snets": signal_snets,
+                "is_digital": _is_digital_or_mcu_ic(comp),
+            }
+        )
+
+    included_indices: set[int] = set()
+    slice_mode = "selection"
+    sanitized_target: str | None = _sanitize_node(target_net) if target_net else None
+    notes: list[str] = []
+
+    if selected_primitive_ids:
+        sel_set = {str(x).strip() for x in selected_primitive_ids if str(x).strip()}
+        sel_upper = {s.upper() for s in sel_set}
+        for entry in comp_entries:
+            if entry["primitiveId"] in sel_set or entry["designator"].upper() in sel_upper:
+                included_indices.add(entry["idx"])
+        notes.append(f"按框选图元提取局部子电路：命中 {len(included_indices)}/{len(raw_comps)} 个器件")
+    elif sanitized_target and sanitized_target not in ("0", "NC"):
+        slice_mode = "bfs_net"
+        hops = max(1, int(max_hops))
+        visited_nets: set[str] = {sanitized_target}
+        frontier: deque[tuple[str, int]] = deque([(sanitized_target, 0)])
+
+        while frontier:
+            cur_net, depth = frontier.popleft()
+            if depth >= hops:
+                continue
+            for c_idx in net_to_indices.get(cur_net, []):
+                entry = comp_entries[c_idx]
+                if entry["is_digital"]:
+                    # Stop at MCU/digital IC boundary; do not drag digital IC into analog slice
+                    continue
+                if _is_skipped_designator(entry["designator"], str(entry["comp"].get("deviceType") or "")):
+                    continue
+                included_indices.add(c_idx)
+                for nxt_net in entry["signal_snets"]:
+                    if nxt_net not in visited_nets and nxt_net not in power_snets:
+                        visited_nets.add(nxt_net)
+                        frontier.append((nxt_net, depth + 1))
+
+        notes.append(
+            f"从目标网络 `{sanitized_target}` 执行 {hops} 跳信号拓扑扩展：提取 {len(included_indices)}/{len(raw_comps)} 个模拟/电源器件"
+        )
+    else:
+        return {
+            "ok": False,
+            "error": "请提供 `selected_primitive_ids`（框选器件）或 `target_net`（目标网络）以切片局部子电路。",
+            "components": [],
+            "boundary_ports": [],
+        }
+
+    included_components = [comp_entries[i]["comp"] for i in sorted(included_indices)]
+    excluded_entries = [e for e in comp_entries if e["idx"] not in included_indices]
+    excluded_designators = [e["designator"] for e in excluded_entries if e["designator"]]
+
+    # Identify boundary ports: signal nets shared between at least one included and one excluded component
+    included_nets: dict[str, list[str]] = {}
+    for i in sorted(included_indices):
+        e = comp_entries[i]
+        for snet in e["signal_snets"]:
+            included_nets.setdefault(snet, []).append(e["designator"])
+
+    boundary_ports: list[dict[str, Any]] = []
+    for snet, inc_des_list in sorted(included_nets.items()):
+        exc_touching = [e for e in excluded_entries if snet in e["all_snets"]]
+        if not exc_touching:
+            continue
+        exc_des_list = [e["designator"] for e in exc_touching if e["designator"]]
+        exc_ic_names = [
+            f"{e['designator']}({e['comp'].get('value') or e['comp'].get('name') or 'IC'})"
+            for e in exc_touching
+            if e["is_digital"] or _infer_kind(e["designator"], str(e["comp"].get("deviceType") or ""), "") == "X"
+        ]
+        sn_low = snet.lower()
+        if any(k in sn_low for k in ("in", "dac", "pwm", "tx", "sig", "src", "stim", "ctrl", "drv")):
+            role = "input"
+        elif any(k in sn_low for k in ("out", "adc", "sense", "fb", "rx", "load", "mon", "meas")):
+            role = "output"
+        else:
+            role = "port"
+
+        boundary_ports.append(
+            {
+                "net": snet,
+                "raw_net": snet_to_raw.get(snet, snet),
+                "included_components": inc_des_list,
+                "excluded_components": exc_des_list,
+                "excluded_ic_names": exc_ic_names,
+                "suggested_role": role,
+            }
+        )
+
+    if boundary_ports:
+        port_desc = ", ".join(f"{bp['net']}({bp['suggested_role']})" for bp in boundary_ports)
+        notes.append(f"识别到 {len(boundary_ports)} 个边界端口网络（已隔离外围/数字器件）：{port_desc}")
+
+    inferred_out = topology.get("output_node")
+    inferred_in = topology.get("input_node")
+    if not inferred_out:
+        if sanitized_target and sanitized_target in included_nets:
+            inferred_out = sanitized_target
+        else:
+            out_bp = next((bp["net"] for bp in boundary_ports if bp["suggested_role"] == "output"), None)
+            if out_bp:
+                inferred_out = out_bp
+    if not inferred_in:
+        in_bp = next((bp["net"] for bp in boundary_ports if bp["suggested_role"] == "input" and bp["net"] != inferred_out), None)
+        if in_bp:
+            inferred_in = in_bp
+
+    result: dict[str, Any] = {
+        "ok": len(included_components) > 0,
+        "document_name": f"{doc_name} [Sliced]",
+        "source": topology.get("source", "lceda_pro_sliced"),
+        "slice_mode": slice_mode,
+        "target_net": sanitized_target,
+        "max_hops": max_hops,
+        "components": included_components,
+        "excluded_designators": excluded_designators,
+        "boundary_ports": boundary_ports,
+        "boundary_port_nets": [bp["net"] for bp in boundary_ports],
+        "stats": {
+            "original_component_count": len(raw_comps),
+            "sliced_component_count": len(included_components),
+            "excluded_component_count": len(excluded_entries),
+            "boundary_port_count": len(boundary_ports),
+        },
+        "notes": notes,
+    }
+    if inferred_out:
+        result["output_node"] = inferred_out
+    if inferred_in:
+        result["input_node"] = inferred_in
+    for passthrough in ("analysis_mode", "analysis_directive", "default_goal", "spec_bounds", "tunable_params", "objectives"):
+        if passthrough in topology:
+            result[passthrough] = topology[passthrough]
+    return result
+
+
+def _extract_subckt_ports(spice_text: str, subckt_name: str) -> list[str] | None:
+    m = re.search(
+        rf"(?im)^\s*\.subckt\s+{re.escape(subckt_name)}\s+(.+)$",
+        spice_text,
+    )
+    if not m:
+        return None
+    ports = [tok for tok in m.group(1).strip().split() if "=" not in tok]
+    return ports
+
+
+def _resolve_5p_subckt(model_name: str, custom_lib_text: str = "") -> tuple[str | None, list[str] | None]:
+    """Check if a 5-pin rail-aware Op-Amp subcircuit (`<MODEL>_5P`) is defined in MODEL_LIBRARY or custom_lib_text."""
+    raw_u = model_name.strip().upper()
+    candidates: list[str] = []
+    if raw_u.endswith("_5P"):
+        candidates.append(raw_u)
+    else:
+        candidates.append(f"{raw_u}_5P")
+        canonical, _ = match_model_name(model_name, comp_kind="X", allow_generic_fallback=False)
+        if canonical:
+            cand_c = canonical if canonical.endswith("_5P") else f"{canonical}_5P"
+            if cand_c not in candidates:
+                candidates.append(cand_c)
+
+    for cand in candidates:
+        if custom_lib_text:
+            ports = _extract_subckt_ports(custom_lib_text, cand)
+            if ports and len(ports) == 5:
+                return cand, ports
+        if cand in MODEL_LIBRARY and MODEL_LIBRARY[cand].get("kind") == "subckt":
+            ports = _extract_subckt_ports(MODEL_LIBRARY[cand].get("spice", ""), cand)
+            if ports and len(ports) == 5:
+                return cand, ports
+    return None, None
+
+
+def _format_5p_pin_order(
+    ports: list[str] | None,
+    inp: str,
+    inn: str,
+    vpos: str,
+    vneg: str,
+    out: str,
+) -> list[str]:
+    """Arrange 5-pin op-amp instance nets to match the target .subckt formal port order."""
+    if ports and len(ports) == 5:
+        p2 = ports[2].lower()
+        if p2 in ("out", "vout", "vo", "output"):
+            return [inp, inn, out, vpos, vneg]
+    return [inp, inn, vpos, vneg, out]
+
+
+def _classify_opamp_signal_pin(pname: str) -> tuple[str | None, str]:
+    """Classify single- or multi-unit Op-Amp signal pin names (1IN+/2IN+/IN1+, 1IN-/2IN-/IN1-, 1OUT/2OUT/OUT1)."""
+    m_p = _OPAMP_INP_RE.match(pname)
+    if m_p:
+        unit = next((g for g in m_p.groupdict().values() if g), "")
+        return "inp", unit
+    m_n = _OPAMP_INN_RE.match(pname)
+    if m_n:
+        unit = next((g for g in m_n.groupdict().values() if g), "")
+        return "inn", unit
+    m_o = _OPAMP_OUT_RE.match(pname)
+    if m_o:
+        unit = next((g for g in m_o.groupdict().values() if g), "")
+        return "out", unit
+    return None, ""
+
+
 def topology_to_spice(
     topology: dict[str, Any],
     goal: str = "",
@@ -282,14 +1059,28 @@ def topology_to_spice(
 
     notes: list[str] = []
     component_map: dict[str, dict[str, Any]] = {}
+    spice_to_designator: dict[str, str] = {}
     net_map: dict[str, list[str]] = {}
     all_nets: set[str] = set()
     power_rails: dict[str, float] = {}
     driven_nets: set[str] = set()
+    node_degree: dict[str, int] = {}
     has_excitation_source = False
     load_component: str | None = None
 
     spice_body: list[str] = []
+
+    def _register_spice_ref(entry: dict[str, Any], des: str, spice_ref: str) -> None:
+        entry["spice_ref"] = spice_ref
+        component_map[des] = entry
+        spice_to_designator[spice_ref] = des
+        if spice_ref != des:
+            component_map[spice_ref] = entry
+
+    def _bump_degree(nets: list[str]) -> None:
+        for n in nets:
+            if n not in ("0", "NC"):
+                node_degree[n] = node_degree.get(n, 0) + 1
 
     for comp in raw_comps:
         des = str(comp.get("designator") or "").strip()
@@ -313,6 +1104,8 @@ def topology_to_spice(
 
         pin_nets: list[str] = []
         pin_by_role: dict[str, str] = {}
+        opamp_units: dict[str, dict[str, str]] = {}
+
         for p in pins:
             pnum = str(p.get("pinNumber") or p.get("number") or "").strip()
             pname = str(p.get("pinName") or p.get("name") or pnum).strip().upper()
@@ -329,17 +1122,26 @@ def topology_to_spice(
                         power_rails[snet] = volt
                         break
 
-            # Pin role mapping across Op-Amp, LDO, Diode, BJT, MOSFET, Switch
-            if pname in ("IN+", "+", "NONINV", "VP", "INP"):
-                pin_by_role["inp"] = snet
-            elif pname in ("IN-", "-", "INV", "VN", "INN"):
-                pin_by_role["inn"] = snet
-            elif pname in ("OUT", "VOUT", "OUTPUT", "VO"):
-                pin_by_role["out"] = snet
-            elif pname in ("IN", "VIN", "INPUT"):
-                pin_by_role["in"] = snet
-            elif pname in ("GND", "VSS", "0"):
+            # Supply rail pins checked FIRST so V+/V-/VCC/VDD/VEE/VSS never collide with signal pins
+            if pname in _OPAMP_VPOS_NAMES:
+                if snet != "NC":
+                    pin_by_role["vpos"] = snet
+            elif pname in _OPAMP_VNEG_NAMES:
+                if snet != "NC":
+                    pin_by_role["vneg"] = snet
+                if pname == "VSS":
+                    pin_by_role["gnd"] = snet if snet != "NC" else "0"
+            elif pname in ("GND", "0"):
                 pin_by_role["gnd"] = "0"
+            elif pname in ("IN", "VIN", "INPUT"):
+                if snet != "NC":
+                    pin_by_role["in"] = snet
+            else:
+                op_role, unit_key = _classify_opamp_signal_pin(pname)
+                if op_role and snet != "NC":
+                    opamp_units.setdefault(unit_key, {})[op_role] = snet
+                    if op_role not in pin_by_role:
+                        pin_by_role[op_role] = snet
 
             # Diode pins
             if kind == "D":
@@ -379,16 +1181,19 @@ def topology_to_spice(
         if des.upper() in ("RLOAD", "RL", "R_LOAD", "ILOAD"):
             load_component = des
 
-        component_map[des] = {
+        comp_entry: dict[str, Any] = {
             "primitiveId": prim_id,
             "designator": des,
+            "spice_ref": des,
             "kind": kind,
             "value": raw_val,
             "manufacturerPart": mpn,
+            "lcscPart": str(comp.get("lcscPart") or (comp.get("otherProperty") or {}).get("Supplier Part") or ""),
             "otherProperty": comp.get("otherProperty") or {},
             "nets": [n for n in pin_nets if n != "NC"],
             "pins": pins,
         }
+        component_map[des] = comp_entry
 
         if kind in ("R", "C", "L"):
             if len(pin_nets) < 2:
@@ -402,14 +1207,18 @@ def topology_to_spice(
                 notes.append(f"磁珠 `{des}` ({raw_val}) 已建模为等效电感 `{ref_name} = {val}`")
             else:
                 val = clean_eda_value(raw_val, kind=kind)
+            _register_spice_ref(comp_entry, des, ref_name)
             spice_body.append(f"{ref_name} {pin_nets[0]} {pin_nets[1]} {val}")
+            _bump_degree(pin_nets[:2])
 
         elif kind in ("V", "I"):
             if len(pin_nets) < 2:
                 continue
             has_excitation_source = True
             driven_nets.add(pin_nets[0])
+            _register_spice_ref(comp_entry, des, des)
             spice_body.append(f"{des} {pin_nets[0]} {pin_nets[1]} {raw_val or 'DC 5'}")
+            _bump_degree(pin_nets[:2])
 
         elif kind == "S":
             if len(pin_nets) >= 4:
@@ -419,7 +1228,9 @@ def topology_to_spice(
                 nc2 = pin_by_role.get("ctrl_n", pin_nets[3])
                 ref_s = des if des.upper().startswith("S") else f"S{des}"
                 model_name = re.sub(r"\s+", "_", (raw_val or mpn or "SW_BUCK").strip())
+                _register_spice_ref(comp_entry, des, ref_s)
                 spice_body.append(f"{ref_s} {n1} {n2} {nc1} {nc2} {model_name}")
+                _bump_degree([n1, n2, nc1, nc2])
             else:
                 notes.append(f"机械开关 `{des}` 引脚不足 4 脚（非受控开关），已跳过仿真")
 
@@ -431,42 +1242,118 @@ def topology_to_spice(
             n_k = pin_by_role.get("cathode", pin_nets[1])
             default_d = "LED_RED" if des.upper().startswith("LED") else "1N4148"
             model_name = re.sub(r"\s+", "_", (raw_val or mpn or default_d).strip())
+            _register_spice_ref(comp_entry, des, ref_d)
             spice_body.append(f"{ref_d} {n_a} {n_k} {model_name}")
+            _bump_degree([n_a, n_k])
 
         elif kind == "Q":
             if len(pin_nets) < 3:
                 continue
+            ref_q = des if des.upper().startswith("Q") else f"Q_{des}"
             nc = pin_by_role.get("c", pin_nets[0])
             nb = pin_by_role.get("b", pin_nets[1])
             ne = pin_by_role.get("e", pin_nets[2])
             model_name = re.sub(r"\s+", "_", (raw_val or mpn or "2N3904").strip())
-            spice_body.append(f"{des} {nc} {nb} {ne} {model_name}")
+            _register_spice_ref(comp_entry, des, ref_q)
+            spice_body.append(f"{ref_q} {nc} {nb} {ne} {model_name}")
+            _bump_degree([nc, nb, ne])
 
         elif kind == "M":
             if len(pin_nets) < 3:
                 continue
+            ref_m = des if des.upper().startswith("M") else f"M_{des}"
             nd = pin_by_role.get("d", pin_nets[0])
             ng = pin_by_role.get("g", pin_nets[1])
             ns = pin_by_role.get("s", pin_nets[2])
             nb = pin_by_role.get("bulk", pin_nets[3] if len(pin_nets) >= 4 else ns)
             model_name = re.sub(r"\s+", "_", (raw_val or mpn or "2N7002").strip())
-            spice_body.append(f"{des} {nd} {ng} {ns} {nb} {model_name}")
+            _register_spice_ref(comp_entry, des, ref_m)
+            spice_body.append(f"{ref_m} {nd} {ng} {ns} {nb} {model_name}")
+            _bump_degree([nd, ng, ns, nb])
 
         elif kind == "X":
             ref_x = des if des.upper().startswith("X") else f"X{des}"
             model_name = re.sub(r"\s+", "_", (raw_val or mpn or "UNKNOWN_IC").strip())
-            if "inp" in pin_by_role and "inn" in pin_by_role and "out" in pin_by_role:
-                spice_body.append(
-                    f"{ref_x} {pin_by_role['inp']} {pin_by_role['inn']} {pin_by_role['out']} {model_name}"
+
+            # Collect complete Op-Amp units (supports both single-unit and multi-unit 1IN+/2IN+ symbols)
+            complete_units = [
+                (ukey, umap)
+                for ukey, umap in sorted(opamp_units.items(), key=lambda kv: kv[0])
+                if "inp" in umap and "inn" in umap and "out" in umap
+            ]
+            if not complete_units and "inp" in pin_by_role and "inn" in pin_by_role and "out" in pin_by_role:
+                complete_units = [("", {"inp": pin_by_role["inp"], "inn": pin_by_role["inn"], "out": pin_by_role["out"]})]
+
+            if complete_units:
+                has_both_rails = (
+                    "vpos" in pin_by_role
+                    and "vneg" in pin_by_role
+                    and pin_by_role["vpos"] != "NC"
+                    and pin_by_role["vneg"] != "NC"
                 )
+                model_5p: str | None = None
+                ports_5p: list[str] | None = None
+                if has_both_rails:
+                    model_5p, ports_5p = _resolve_5p_subckt(model_name, custom_lib_text=custom_lib_text)
+                    if model_5p:
+                        notes.append(
+                            f"运放 `{des}` 已连接正负电源轨 ({pin_by_role['vpos']}/{pin_by_role['vneg']})，自动启用 5 脚轨感知模型 `{model_5p}`"
+                        )
+                    else:
+                        notes.append(
+                            f"运放 `{des}` 检测到正负电源轨 ({pin_by_role['vpos']}/{pin_by_role['vneg']})，但未定义 `{model_name}_5P`，已优雅降级为 3 脚模型 `{model_name}`"
+                        )
+
+                for u_idx, (ukey, umap) in enumerate(complete_units):
+                    inst_ref = ref_x if len(complete_units) == 1 else f"{ref_x}_{ukey or (u_idx + 1)}"
+                    if u_idx == 0:
+                        _register_spice_ref(comp_entry, des, inst_ref)
+                    else:
+                        spice_to_designator[inst_ref] = des
+                        component_map[inst_ref] = comp_entry
+                    if model_5p:
+                        ordered_5p = _format_5p_pin_order(
+                            ports_5p,
+                            umap["inp"],
+                            umap["inn"],
+                            pin_by_role["vpos"],
+                            pin_by_role["vneg"],
+                            umap["out"],
+                        )
+                        spice_body.append(f"{inst_ref} {' '.join(ordered_5p)} {model_5p}")
+                        _bump_degree(ordered_5p)
+                    else:
+                        spice_body.append(f"{inst_ref} {umap['inp']} {umap['inn']} {umap['out']} {model_name}")
+                        _bump_degree([umap["inp"], umap["inn"], umap["out"]])
             elif "in" in pin_by_role and "out" in pin_by_role:
-                spice_body.append(
-                    f"{ref_x} {pin_by_role['in']} {pin_by_role.get('gnd', '0')} {pin_by_role['out']} {model_name}"
-                )
+                _register_spice_ref(comp_entry, des, ref_x)
+                gnd_n = pin_by_role.get("gnd", "0")
+                spice_body.append(f"{ref_x} {pin_by_role['in']} {gnd_n} {pin_by_role['out']} {model_name}")
+                _bump_degree([pin_by_role["in"], gnd_n, pin_by_role["out"]])
             else:
                 usable = [n for n in pin_nets if n != "NC"][:3]
                 if len(usable) >= 3:
+                    _register_spice_ref(comp_entry, des, ref_x)
                     spice_body.append(f"{ref_x} {' '.join(usable)} {model_name}")
+                    _bump_degree(usable)
+
+    # Leverage boundary_ports from slice_subcircuit_topology when picking input/output nodes
+    boundary_ports = topology.get("boundary_ports") or []
+    bp_out_cands = [
+        _sanitize_node(bp["net"])
+        for bp in boundary_ports
+        if isinstance(bp, dict) and bp.get("net") and bp.get("suggested_role") == "output"
+    ]
+    bp_in_cands = [
+        _sanitize_node(bp["net"])
+        for bp in boundary_ports
+        if isinstance(bp, dict) and bp.get("net") and bp.get("suggested_role") == "input"
+    ]
+    bp_any_cands = [
+        _sanitize_node(bp["net"])
+        for bp in boundary_ports
+        if isinstance(bp, dict) and bp.get("net")
+    ]
 
     # Detect input and output nodes
     def _pick_net(override: str | None, preferred: list[str], exclude: set[str]) -> str:
@@ -482,12 +1369,12 @@ def topology_to_spice(
 
     detected_out = _pick_net(
         output_net or topology.get("output_node"),
-        ["vout", "out", "vo", "v_out", "load", "vload"],
+        ["vout", "out", "vo", "v_out", "load", "vload"] + bp_out_cands + bp_any_cands,
         set(),
     )
     detected_in = _pick_net(
         input_net or topology.get("input_node"),
-        ["vin", "in", "sig_in", "sw", "v_in"],
+        ["vin", "in", "sig_in", "sw", "v_in"] + bp_in_cands + bp_any_cands,
         {detected_out},
     )
 
@@ -496,6 +1383,15 @@ def topology_to_spice(
     )
 
     header = [f"* LCEDA Pro Schematic Topology: {doc_name}"]
+
+    # High-Z port termination on single-pin boundary ports (prevents floating-node errors after MCU slicing)
+    for bp in boundary_ports:
+        if not isinstance(bp, dict) or not bp.get("net"):
+            continue
+        bp_net = _sanitize_node(bp["net"])
+        if bp_net not in ("0", "NC", detected_in) and bp_net in all_nets and node_degree.get(bp_net, 0) == 1:
+            spice_body.append(f"Rport_{bp_net} {bp_net} 0 1meg")
+            notes.append(f"已为隔离边界端口 `{bp_net}` 添加 1MΩ 高阻观测端接 `Rport_{bp_net}`")
 
     # Auto-inject DC supply voltage sources for detected power rails (if not already driven!)
     injected_rails: list[str] = []
@@ -554,7 +1450,9 @@ def topology_to_spice(
         "output_node": detected_out,
         "load_component": load_component,
         "power_rails": power_rails,
+        "boundary_ports": boundary_ports,
         "component_map": component_map,
+        "spice_to_designator": spice_to_designator,
         "net_map": net_map,
         "model_completion": model_res,
         "inferred_plan": inferred_plan,
@@ -596,15 +1494,7 @@ def infer_goal_plan(
         objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
         notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz (±8% 规格窗口)")
 
-    # 2. Parse gain target in dB (e.g. "增益 20 dB", "20dB")
-    m_db = re.search(r"(?:增益|gain)[^\d]{0,12}(\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
-    if m_db:
-        g_db = float(m_db.group(1))
-        spec_bounds["dc_gain_db"] = {"min": round(g_db - 0.6, 2), "max": round(g_db + 0.6, 2)}
-        objectives["dc_gain_db"] = {"target": g_db, "weight": 3.0}
-        notes.append(f"推导目标直流增益 = {g_db:g} dB (±0.6 dB)")
-
-    # 3. Parse peaking / Butterworth flatness
+    # 2. Parse peaking / Butterworth flatness BEFORE standalone signed dB fallback
     m_pk = re.search(r"(?:谐振峰|peaking)[^\d]{0,10}(\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
     if m_pk:
         pk = float(m_pk.group(1))
@@ -615,6 +1505,25 @@ def infer_goal_plan(
         spec_bounds["peaking_db"] = {"max": 0.4}
         objectives["peaking_db"] = {"max": 0.3, "weight": 2.0}
         notes.append("检测到巴特沃斯需求：谐振峰 <= 0.4 dB")
+
+    # 3. Parse signed gain target in dB (e.g. "增益 20 dB", "增益 -6 dB", "-3.5 dB")
+    m_db = re.search(r"(?:增益|gain|衰减)[^\d+-]{0,12}([+-]?\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
+    if not m_db:
+        # Support bare signed dB values like "-3.5 dB" or "+6 dB" (excluding f_-3dB / peaking matches)
+        for cand in re.finditer(r"(?<![A-Za-z0-9_])([+-]\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE):
+            if m_pk and m_pk.start() <= cand.start() <= m_pk.end():
+                continue
+            prefix_ctx = text[max(0, cand.start() - 8) : cand.start()].lower()
+            suffix_ctx = text[cand.end() : cand.end() + 8].lower()
+            if "f" in prefix_ctx[-2:] or "截止" in prefix_ctx or "截止" in suffix_ctx:
+                continue
+            m_db = cand
+            break
+    if m_db:
+        g_db = float(m_db.group(1))
+        spec_bounds["dc_gain_db"] = {"min": round(g_db - 0.6, 2), "max": round(g_db + 0.6, 2)}
+        objectives["dc_gain_db"] = {"target": g_db, "weight": 3.0}
+        notes.append(f"推导目标直流增益 = {g_db:g} dB (±0.6 dB)")
 
     # 4. Parse output ripple target (e.g. "纹波 < 30 mV", "纹波降至 25mV")
     m_rip = re.search(r"(?:纹波|ripple)[^\d]{0,14}(\d+(?:\.\d+)?)\s*(mV|V)", text, re.IGNORECASE)

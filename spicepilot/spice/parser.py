@@ -39,23 +39,84 @@ SPICE_SUFFIXES: dict[str, float] = {
     "f": 1e-15,
 }
 
+# European RKM notation: 4K7 -> 4700, 2R2 -> 2.2, 3u3 -> 3.3e-6, 1M5 -> 1.5e6, 2m2 -> 2.2e-3
+_RKM_RE = re.compile(
+    r"^\s*([+-]?\d+)([RrKkMmUuNnPpFfGgTt])(\d+)\s*(?:ohms?|Ω|ω|Ω|Hz|hz|[FfHhVvAa])?\s*$"
+)
+
+_RKM_SCALES: dict[str, float] = {
+    "T": 1e12,
+    "t": 1e12,
+    "G": 1e9,
+    "g": 1e9,
+    "M": 1e6,
+    "K": 1e3,
+    "k": 1e3,
+    "R": 1.0,
+    "r": 1.0,
+    "F": 1.0,
+    "m": 1e-3,
+    "U": 1e-6,
+    "u": 1e-6,
+    "N": 1e-9,
+    "n": 1e-9,
+    "P": 1e-12,
+    "p": 1e-12,
+    "f": 1e-15,
+}
+
 _ENG_RE = re.compile(
-    r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(meg|t|g|k|m|u|n|p|f)?[a-zA-ZΩω]*\s*$",
-    re.IGNORECASE,
+    r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-ZΩωΩ]*)\s*$"
 )
 
 
 def parse_eng_value(raw: str | float | int) -> float:
-    """Parse a SPICE engineering string (e.g. '4.7k', '100n', '2.2meg') into float."""
+    """Parse a SPICE/EDA engineering string into float.
+
+    Supports standard SPICE suffixes ('4.7k', '100n', '2.2meg', '10f'), case-aware units
+    ('10F' -> 10.0 Farads vs '10f' -> 1e-14 femto; '1MΩ'/'1MOhm'/'1MHz' -> 1e6),
+    Unicode micro/ohm symbols ('22µF', '10kΩ'), and European RKM notation ('4K7', '2R2', '3u3').
+    """
     if isinstance(raw, (int, float)):
         return float(raw)
-    s = str(raw).strip()
+    s = str(raw).strip().replace("µ", "u").replace("μ", "u")
+
+    # 1. European RKM notation (e.g. 4K7 -> 4700.0, 2R2 -> 2.2, 3u3 -> 3.3e-6, 1M5 -> 1.5e6)
+    rkm = _RKM_RE.match(s)
+    if rkm:
+        int_part, letter, frac_part = rkm.group(1), rkm.group(2), rkm.group(3)
+        num = float(f"{int_part}.{frac_part}")
+        return num * _RKM_SCALES[letter]
+
+    # 2. Standard number + optional engineering prefix + optional unit
     m = _ENG_RE.match(s)
     if not m:
         raise ValueError(f"Cannot parse SPICE engineering value: '{raw}'")
     num = float(m.group(1))
-    suffix = (m.group(2) or "").lower()
-    return num * SPICE_SUFFIXES.get(suffix, 1.0)
+    tail = m.group(2) or ""
+    if not tail:
+        return num
+
+    tail_low = tail.lower()
+    if tail_low.startswith("meg"):
+        return num * 1e6
+
+    # Uppercase 'F' with no preceding SI prefix is unit Farad (e.g. '10F', '0.47F', '10Farad'),
+    # whereas lowercase 'f' ('10f', '10fF') is femto (1e-15).
+    if tail[0] == "F":
+        return num
+
+    # Uppercase 'M' followed by explicit SI unit (Ω/Ohm/Hz) means Mega (1e6),
+    # while lowercase 'm' ('50m', '40mΩ') remains milli (1e-3).
+    if tail[0] == "M":
+        rest = tail[1:]
+        if rest in ("Ω", "ω", "Ω") or rest.lower() in ("ohm", "ohms", "hz"):
+            return num * 1e6
+
+    first_low = tail[0].lower()
+    if first_low in ("t", "g", "k", "m", "u", "n", "p", "f"):
+        return num * SPICE_SUFFIXES[first_low]
+    return num
 
 
 def format_eng_value(value: float, sig_figs: int = 3) -> str:

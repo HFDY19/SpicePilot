@@ -1,0 +1,167 @@
+"""PCB Trace Parasitics Back-Annotation Engine (Pre-Layout vs Post-Layout SPICE Comparison)."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from spicepilot.spice.backend import run_spice_simulation
+from spicepilot.spice.metrics import extract_metrics
+from spicepilot.spice.parser import format_eng_value
+from spicepilot.spice.plotter import extract_chart_series
+
+
+def estimate_trace_parasitics(
+    length_mm: float,
+    width_mm: float = 0.25,
+    copper_oz: float = 1.0,
+    vias: int = 0,
+) -> dict[str, Any]:
+    """Estimate microstrip PCB trace inductance (nH), DC resistance (Ohm), and stray capacitance (pF)."""
+    length = max(0.1, float(length_mm))
+    width = max(0.05, float(width_mm))
+    oz = max(0.5, float(copper_oz))
+    n_vias = max(0, int(vias))
+
+    # Typical FR4 1oz Cu microstrip estimates (~0.85 nH/mm + 0.6 nH/via, 0.49 mOhm/sq, ~0.08 pF/mm)
+    l_nh = 0.85 * length + 0.6 * n_vias
+    r_ohm = (0.49e-3 / oz) * (length / width) + 0.002 * n_vias
+    c_pf = 0.08 * length * ((width / 0.25) ** 0.3) + 0.3 * n_vias
+
+    return {
+        "length_mm": round(length, 2),
+        "width_mm": round(width, 3),
+        "copper_oz": oz,
+        "vias": n_vias,
+        "L_nh": round(l_nh, 3),
+        "R_ohm": round(r_ohm, 5),
+        "C_pf": round(c_pf, 3),
+        "L_spice": format_eng_value(l_nh * 1e-9, sig_figs=3),
+        "R_spice": format_eng_value(r_ohm, sig_figs=3),
+        "C_spice": format_eng_value(c_pf * 1e-12, sig_figs=3),
+    }
+
+
+def inject_pcb_parasitics(
+    netlist: str,
+    trace_specs: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Inject lumped PCB trace R/L/C parasitics onto specified schematic nets for Post-Layout simulation.
+
+    For each target net, splits the first downstream non-source component connection via
+    `R_par` + `L_par` series branch and adds stray `C_par` to GND.
+    """
+    lines = netlist.splitlines()
+    injected_info: list[dict[str, Any]] = []
+    extra_lines: list[str] = []
+
+    for idx, spec in enumerate(trace_specs, start=1):
+        net = str(spec.get("net") or "").strip().lower()
+        if not net or net in ("0", "gnd"):
+            continue
+        est = estimate_trace_parasitics(
+            length_mm=float(spec.get("length_mm", 25.0)),
+            width_mm=float(spec.get("width_mm", 0.25)),
+            copper_oz=float(spec.get("copper_oz", 1.0)),
+            vias=int(spec.get("vias", 1)),
+        )
+        mid_r = f"pcb_{net}_r{idx}"
+        split_node = f"pcb_{net}_post{idx}"
+
+        # Split the first passive/diode/active branch attached to `net` so trace L/R is in series
+        replaced = False
+        in_subckt = False
+        for li, line in enumerate(lines):
+            s = line.strip()
+            low = s.lower()
+            if li == 0 or not s or s.startswith("*"):
+                continue
+            if low.startswith(".subckt"):
+                in_subckt = True
+                continue
+            if low.startswith(".ends"):
+                in_subckt = False
+                continue
+            if in_subckt or low.startswith("."):
+                continue
+            parts = s.split()
+            if len(parts) >= 4 and parts[0][0].upper() in ("R", "C", "L", "D", "X"):
+                # Replace occurrence of `net` in pin slots (tokens 1..2 for 2-pin)
+                pin_end = 3 if parts[0][0].upper() in ("R", "C", "L", "D") else len(parts) - 1
+                for pi in range(1, min(pin_end, len(parts))):
+                    if parts[pi].lower() == net:
+                        parts[pi] = split_node
+                        lines[li] = " ".join(parts)
+                        replaced = True
+                        break
+            if replaced:
+                break
+
+        if replaced:
+            extra_lines.append(f"R_pcb_{idx} {net} {mid_r} {est['R_spice']}")
+            extra_lines.append(f"L_pcb_{idx} {mid_r} {split_node} {est['L_spice']}")
+            extra_lines.append(f"C_pcb_{idx} {split_node} 0 {est['C_spice']}")
+            injected_info.append({"net": net, "injected": True, **est})
+        else:
+            # Even if net wasn't split, attach stray shunt capacitance on net
+            extra_lines.append(f"C_pcb_{idx} {net} 0 {est['C_spice']}")
+            injected_info.append({"net": net, "injected": True, "mode": "shunt_only", **est})
+
+    # Insert parasitic elements right before .end
+    while lines and lines[-1].strip().lower() == ".end":
+        lines.pop()
+    if extra_lines:
+        lines.append("")
+        lines.append("* === Back-Annotated PCB Trace Parasitics (SpicePilot) ===")
+        lines.extend(extra_lines)
+    lines.append(".end")
+    return "\n".join(lines) + "\n", injected_info
+
+
+def compare_pre_post_layout(
+    netlist: str,
+    trace_specs: list[dict[str, Any]],
+    output_node: str = "out",
+    input_node: str | None = None,
+    dll_override: str = "",
+    bin_override: str = "",
+) -> dict[str, Any]:
+    """Compare Pre-Layout (ideal schematic) vs Post-Layout (PCB trace parasitics) simulations."""
+    if not trace_specs:
+        return {"ok": False, "error": "trace_specs must contain at least one net trace specification."}
+
+    pre_sim = run_spice_simulation(netlist, dll_override=dll_override, bin_override=bin_override)
+    if not pre_sim.ok:
+        return {"ok": False, "error": f"Pre-layout simulation failed: {pre_sim.errors}"}
+    pre_m = extract_metrics(pre_sim, output_node=output_node, input_node=input_node).get("primary", {})
+    pre_chart = extract_chart_series(pre_sim, output_node=output_node, input_node=input_node)
+
+    post_net, par_summary = inject_pcb_parasitics(netlist, trace_specs)
+    post_sim = run_spice_simulation(post_net, dll_override=dll_override, bin_override=bin_override)
+    if not post_sim.ok:
+        return {"ok": False, "error": f"Post-layout simulation failed: {post_sim.errors}", "post_netlist": post_net}
+    post_m = extract_metrics(post_sim, output_node=output_node, input_node=input_node).get("primary", {})
+    post_chart = extract_chart_series(post_sim, output_node=output_node, input_node=input_node)
+
+    deltas: list[str] = []
+    for k, label in (
+        ("f_3db_hz", "截止频率"),
+        ("peaking_db", "谐振峰"),
+        ("ripple_mv", "输出纹波"),
+        ("overshoot_pct", "过冲"),
+        ("v_steady_mean_v", "稳态电压"),
+    ):
+        v0, v1 = pre_m.get(k), post_m.get(k)
+        if isinstance(v0, (int, float)) and isinstance(v1, (int, float)) and abs(v1 - v0) > 1e-4:
+            deltas.append(f"{label}: {v0} → {v1} ({v1 - v0:+.3g})")
+
+    return {
+        "ok": True,
+        "pre_metrics": pre_m,
+        "post_metrics": post_m,
+        "pre_chart": pre_chart,
+        "post_chart": post_chart,
+        "parasitic_summary": par_summary,
+        "delta_summary_zh": "；".join(deltas) if deltas else "注入 PCB 走线寄生参数后关键指标变化微小，布局鲁棒性良好。",
+        "post_netlist": post_net,
+    }

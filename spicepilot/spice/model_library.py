@@ -98,6 +98,108 @@ MODEL_LIBRARY: dict[str, dict[str, str]] = {
             ".ends OPAMP_GENERIC"
         ),
     },
+    # --- 5-Pin Rail-Aware Op-Amps (inp inn vcc vee out: output swing clamping + Vos + GBW) ---
+    "LM358_5P": {
+        "kind": "subckt",
+        "category": "opamp_5p",
+        "description": "5-Pin Rail-Aware LM358 (GBW ~1 MHz, single-supply swing Vcc-1.5V to Vee+0.05V, Vos=2mV)",
+        "spice": (
+            ".subckt LM358_5P inp inn vcc vee out\n"
+            "Vos inp inp_os DC 2m\n"
+            "Rin inp_os inn 2meg\n"
+            "Iq vcc vee DC 0.5m\n"
+            "Egain n1 0 inp_os inn 1e5\n"
+            "Rp n1 n2 1k tc1=2e-4\n"
+            "Cp n2 0 15.915u tc1=-1e-3\n"
+            "Bclamp n3 0 V = min(V(vcc)-1.5, max(V(vee)+0.05, V(n2)))\n"
+            "Rout n3 out 100\n"
+            ".ends LM358_5P"
+        ),
+    },
+    "LMV358_5P": {
+        "kind": "subckt",
+        "category": "opamp_5p",
+        "description": "5-Pin Rail-to-Rail LMV358 (GBW ~1 MHz, swing Vcc-0.05V to Vee+0.05V, Vos=1.5mV)",
+        "spice": (
+            ".subckt LMV358_5P inp inn vcc vee out\n"
+            "Vos inp inp_os DC 1.5m\n"
+            "Rin inp_os inn 5meg\n"
+            "Iq vcc vee DC 0.2m\n"
+            "Egain n1 0 inp_os inn 8e4\n"
+            "Rp n1 n2 1k tc1=2e-4\n"
+            "Cp n2 0 12.73u tc1=-1e-3\n"
+            "Bclamp n3 0 V = min(V(vcc)-0.05, max(V(vee)+0.05, V(n2)))\n"
+            "Rout n3 out 80\n"
+            ".ends LMV358_5P"
+        ),
+    },
+    "TL072_5P": {
+        "kind": "subckt",
+        "category": "opamp_5p",
+        "description": "5-Pin Rail-Aware TL072 JFET Op-Amp (GBW ~3 MHz, swing Vcc-1.5V to Vee+1.5V)",
+        "spice": (
+            ".subckt TL072_5P inp inn vcc vee out\n"
+            "Vos inp inp_os DC 3m\n"
+            "Rin inp_os inn 100meg\n"
+            "Iq vcc vee DC 1.4m\n"
+            "Egain n1 0 inp_os inn 2e5\n"
+            "Rp n1 n2 1k tc1=1.5e-4\n"
+            "Cp n2 0 10.61u tc1=-8e-4\n"
+            "Bclamp n3 0 V = min(V(vcc)-1.5, max(V(vee)+1.5, V(n2)))\n"
+            "Rout n3 out 50\n"
+            ".ends TL072_5P"
+        ),
+    },
+    "NE5532_5P": {
+        "kind": "subckt",
+        "category": "opamp_5p",
+        "description": "5-Pin Rail-Aware NE5532 Audio Op-Amp (GBW ~10 MHz, swing Vcc-2V to Vee+2V)",
+        "spice": (
+            ".subckt NE5532_5P inp inn vcc vee out\n"
+            "Vos inp inp_os DC 0.5m\n"
+            "Rin inp_os inn 300k\n"
+            "Iq vcc vee DC 4m\n"
+            "Egain n1 0 inp_os inn 1e5\n"
+            "Rp n1 n2 1k tc1=1.5e-4\n"
+            "Cp n2 0 1.5915u tc1=-6e-4\n"
+            "Bclamp n3 0 V = min(V(vcc)-2.0, max(V(vee)+2.0, V(n2)))\n"
+            "Rout n3 out 30\n"
+            ".ends NE5532_5P"
+        ),
+    },
+    "OPA2134_5P": {
+        "kind": "subckt",
+        "category": "opamp_5p",
+        "description": "5-Pin Rail-Aware OPA2134 FET Op-Amp (GBW ~8 MHz, swing Vcc-1.2V to Vee+1.2V)",
+        "spice": (
+            ".subckt OPA2134_5P inp inn vcc vee out\n"
+            "Vos inp inp_os DC 0.5m\n"
+            "Rin inp_os inn 100meg\n"
+            "Iq vcc vee DC 4m\n"
+            "Egain n1 0 inp_os inn 1.2e5\n"
+            "Rp n1 n2 1k tc1=1e-4\n"
+            "Cp n2 0 2.387u tc1=-5e-4\n"
+            "Bclamp n3 0 V = min(V(vcc)-1.2, max(V(vee)+1.2, V(n2)))\n"
+            "Rout n3 out 20\n"
+            ".ends OPA2134_5P"
+        ),
+    },
+    "OPAMP_GENERIC_5P": {
+        "kind": "subckt",
+        "category": "opamp_5p",
+        "description": "5-Pin Rail-Aware Generic Op-Amp Macro-Model (GBW ~5 MHz)",
+        "spice": (
+            ".subckt OPAMP_GENERIC_5P inp inn vcc vee out\n"
+            "Rin inp inn 10meg\n"
+            "Iq vcc vee DC 1m\n"
+            "Egain n1 0 inp inn 1e5\n"
+            "Rp n1 n2 1k tc1=1.5e-4\n"
+            "Cp n2 0 3.183u tc1=-8e-4\n"
+            "Bclamp n3 0 V = min(V(vcc)-0.2, max(V(vee)+0.2, V(n2)))\n"
+            "Rout n3 out 50\n"
+            ".ends OPAMP_GENERIC_5P"
+        ),
+    },
     # --- Switches ---
     "SW_BUCK": {
         "kind": "model",
@@ -228,15 +330,15 @@ MODEL_LIBRARY: dict[str, dict[str, str]] = {
         "description": "Power N-Channel MOSFET (100V / 33A)",
         "spice": ".model IRF540N NMOS(LEVEL=1 VTO=3.2 KP=18.0 RD=0.02 RS=0.015 CBD=600p CBS=600p LAMBDA=0.01)",
     },
-    # --- LDO Regulators (3-pin: in gnd out) ---
+    # --- LDO Regulators (3-pin: in gnd out, with realistic Dropout Voltage Vdo) ---
     "AMS1117_3V3": {
         "kind": "subckt",
         "category": "ldo",
-        "description": "3.3V 1A LDO Voltage Regulator Macro-Model (in gnd out)",
+        "description": "3.3V 1A LDO Voltage Regulator Macro-Model (in gnd out, Vdo ~1.1V)",
         "spice": (
             ".subckt AMS1117_3V3 in gnd out\n"
-            "Vref ref gnd DC 3.3\n"
-            "Eerr err gnd ref out 120\n"
+            "Bref ref gnd V = { max(0, min(3.3, V(in, gnd) - 1.1)) }\n"
+            "Eerr err gnd ref out 150\n"
             "Rcomp err gate 10k tc1=2e-4\n"
             "Ccomp gate gnd 22n tc1=-1e-3\n"
             "Bpass in out I = { max(0, min(1.2, 0.8 * V(gate))) * (V(in) > V(out) ? 1 : 0) }\n"
@@ -247,11 +349,11 @@ MODEL_LIBRARY: dict[str, dict[str, str]] = {
     "XC6206_3V3": {
         "kind": "subckt",
         "category": "ldo",
-        "description": "3.3V Low-Power CMOS LDO Macro-Model (in gnd out)",
+        "description": "3.3V Low-Power CMOS LDO Macro-Model (in gnd out, Vdo ~0.25V)",
         "spice": (
             ".subckt XC6206_3V3 in gnd out\n"
-            "Vref ref gnd DC 3.3\n"
-            "Eerr err gnd ref out 100\n"
+            "Bref ref gnd V = { max(0, min(3.3, V(in, gnd) - 0.25)) }\n"
+            "Eerr err gnd ref out 120\n"
             "Rcomp err gate 15k tc1=2e-4\n"
             "Ccomp gate gnd 33n tc1=-1e-3\n"
             "Bpass in out I = { max(0, min(0.35, 0.5 * V(gate))) * (V(in) > V(out) ? 1 : 0) }\n"
@@ -556,5 +658,146 @@ def resolve_and_complete_models(
         "models_unresolved": unresolved,
         "ignored_designators": ignored_list,
         "model_lib_text": "\n\n".join(lib_blocks) + ("\n" if lib_blocks else ""),
+        "notes": notes,
+    }
+
+
+def synthesize_datasheet_model(
+    part_name: str,
+    category: str,
+    specs: dict[str, Any],
+    verify: bool = True,
+) -> dict[str, Any]:
+    """Synthesize a parameterized SPICE .subckt/.model from datasheet specs and self-verify in ngspice."""
+    import math
+    from spicepilot.spice.backend import run_spice_simulation
+    from spicepilot.spice.metrics import extract_metrics
+
+    safe_part = re.sub(r"[^A-Za-z0-9_]", "_", part_name.strip()).upper() or "CUSTOM_PART"
+    cat = category.strip().lower()
+    notes: list[str] = []
+    verification: dict[str, Any] = {}
+
+    if cat == "opamp":
+        gbw = max(1e3, float(specs.get("gbw_hz", 2e6)))
+        aol = max(100.0, float(specs.get("aol", 1e5)))
+        rout = max(1.0, float(specs.get("rout_ohm", 50.0)))
+        vos_mv = float(specs.get("vos_mv", 1.0))
+        v_hi = float(specs.get("v_headroom_hi", 1.2))
+        v_lo = float(specs.get("v_headroom_lo", 0.1))
+        pins = int(specs.get("pins", 5))
+        fp = gbw / aol
+        cp_f = 1.0 / (2.0 * math.pi * 1000.0 * fp)
+        if pins == 5:
+            spice_model = (
+                f".subckt {safe_part} inp inn vcc vee out\n"
+                f"Vos inp inp_os DC {vos_mv}m\n"
+                f"Rin inp_os inn 10meg\n"
+                f"Egain n1 0 inp_os inn {aol:g}\n"
+                f"Rp n1 n2 1k tc1=1.5e-4\n"
+                f"Cp n2 0 {cp_f:.6g} tc1=-8e-4\n"
+                f"Bclamp n3 0 V = min(V(vcc)-{v_hi:g}, max(V(vee)+{v_lo:g}, V(n2)))\n"
+                f"Rout n3 out {rout:g}\n"
+                f".ends {safe_part}"
+            )
+            tb = (
+                f"* Testbench {safe_part}\n"
+                f"Vcc vcc 0 DC 12\nVee vee 0 DC -12\nVin in 0 AC 1\n"
+                f"Rf out fb 90k\nRg fb 0 10k\nRload out 0 10k\n"
+                f"Xu1 in fb vcc vee out {safe_part}\n"
+                f".ac dec 40 10 {max(gbw * 5, 1e6):.6g}\n"
+                f"{spice_model}\n.end\n"
+            )
+        else:
+            spice_model = (
+                f".subckt {safe_part} inp inn out\n"
+                f"Rin inp inn 10meg\n"
+                f"Egain n1 0 inp inn {aol:g}\n"
+                f"Rp n1 n2 1k tc1=1.5e-4\n"
+                f"Cp n2 0 {cp_f:.6g} tc1=-8e-4\n"
+                f"Ebuf n3 0 n2 0 1\n"
+                f"Rout n3 out {rout:g}\n"
+                f".ends {safe_part}"
+            )
+            tb = (
+                f"* Testbench {safe_part}\nVin in 0 AC 1\n"
+                f"Rf out fb 90k\nRg fb 0 10k\nRload out 0 10k\n"
+                f"Xu1 in fb out {safe_part}\n"
+                f".ac dec 40 10 {max(gbw * 5, 1e6):.6g}\n"
+                f"{spice_model}\n.end\n"
+            )
+        notes.append(f"合成 {pins} 脚运放宏模型 `{safe_part}` (GBW={gbw/1e6:.2f} MHz, Aol={aol:g}, Rout={rout}Ω)")
+        if verify:
+            sim = run_spice_simulation(tb)
+            m = extract_metrics(sim, output_node="out", input_node="in").get("primary", {})
+            verification = {
+                "testbench_ok": sim.ok,
+                "measured_10x_gain_db": m.get("dc_gain_db"),
+                "measured_10x_bw_hz": m.get("f_3db_hz"),
+                "expected_10x_bw_hz": round(gbw / 10.0, 1),
+            }
+
+    elif cat == "ldo":
+        vout = max(0.5, float(specs.get("vout_v", 3.3)))
+        vdo = max(0.05, float(specs.get("v_dropout_v", 0.3)))
+        imax = max(0.05, float(specs.get("imax_a", 0.5)))
+        spice_model = (
+            f".subckt {safe_part} in gnd out\n"
+            f"Bref ref gnd V = {{ max(0, min({vout:g}, V(in, gnd) - {vdo:g})) }}\n"
+            f"Eerr err gnd ref out 150\n"
+            f"Rcomp err gate 10k tc1=2e-4\n"
+            f"Ccomp gate gnd 22n tc1=-1e-3\n"
+            f"Bpass in out I = {{ max(0, min({imax:g}, 0.8 * V(gate))) * (V(in) > V(out) ? 1 : 0) }}\n"
+            f"Rbleed out gnd 2k\n"
+            f".ends {safe_part}"
+        )
+        notes.append(f"合成 3 脚 LDO 宏模型 `{safe_part}` (Vout={vout}V, Dropout={vdo}V, Imax={imax}A)")
+        if verify:
+            tb_nom = f"* LDO Nom\nVin in 0 DC {vout + vdo + 1.5:.2f}\nXu1 in 0 out {safe_part}\nRload out 0 33\n.op\n{spice_model}\n.end\n"
+            tb_do = f"* LDO Dropout\nVin in 0 DC {vout + vdo * 0.4:.2f}\nXu1 in 0 out {safe_part}\nRload out 0 33\n.op\n{spice_model}\n.end\n"
+            s1, s2 = run_spice_simulation(tb_nom), run_spice_simulation(tb_do)
+            v1 = extract_metrics(s1).get("primary", {}).get("node_voltages_v", {}).get("out") if s1.ok else None
+            v2 = extract_metrics(s2).get("primary", {}).get("node_voltages_v", {}).get("out") if s2.ok else None
+            verification = {"testbench_ok": s1.ok and s2.ok, "vout_nominal_v": v1, "vout_in_dropout_v": v2}
+
+    elif cat == "nmos":
+        vto = float(specs.get("vto_v", 1.5))
+        rds = max(0.005, float(specs.get("rds_on_ohm", 0.05)))
+        ciss_pf = max(5.0, float(specs.get("ciss_pf", 200.0)))
+        kp = round(1.0 / max(rds * 4.0, 0.02), 3)
+        spice_model = (
+            f".model {safe_part} NMOS(LEVEL=1 VTO={vto:g} KP={kp:g} "
+            f"RD={rds*0.5:.4g} RS={rds*0.5:.4g} CBD={ciss_pf*0.5:.3g}p CBS={ciss_pf*0.5:.3g}p LAMBDA=0.02)"
+        )
+        notes.append(f"合成 NMOS 模型 `{safe_part}` (Vto={vto}V, Rds(on)≈{rds}Ω, Ciss≈{ciss_pf}pF)")
+        if verify:
+            tb = f"* NMOS TB\nVdd dd 0 DC 5\nVg g 0 DC {vto + 3.0:.2f}\nRload dd d 10\nM1 d g 0 0 {safe_part}\n.op\n{spice_model}\n.end\n"
+            s = run_spice_simulation(tb)
+            vd = extract_metrics(s).get("primary", {}).get("node_voltages_v", {}).get("d") if s.ok else None
+            verification = {"testbench_ok": s.ok, "v_drain_on_v": vd}
+
+    elif cat == "diode":
+        vf = max(0.15, float(specs.get("vf_v", 0.45)))
+        rs = max(0.01, float(specs.get("rs_ohm", 0.05)))
+        bv = max(5.0, float(specs.get("bv_v", 40.0)))
+        cjo_pf = max(1.0, float(specs.get("cjo_pf", 100.0)))
+        is_val = 10e-6 if vf < 0.55 else 2.5e-9
+        n_val = 1.08 if vf < 0.55 else 1.75
+        spice_model = f".model {safe_part} D(IS={is_val:.3g} RS={rs:g} N={n_val:g} BV={bv:g} IBV=1m CJO={cjo_pf:g}p)"
+        notes.append(f"合成二极管模型 `{safe_part}` (Vf≈{vf}V, RS={rs}Ω, BV={bv}V)")
+        if verify:
+            tb = f"* Diode TB\nVin in 0 DC 5\nR1 in a 47\nD1 a 0 {safe_part}\n.op\n{spice_model}\n.end\n"
+            s = run_spice_simulation(tb)
+            va = extract_metrics(s).get("primary", {}).get("node_voltages_v", {}).get("a") if s.ok else None
+            verification = {"testbench_ok": s.ok, "measured_vf_v": va}
+    else:
+        return {"ok": False, "error": f"Unsupported datasheet model category '{category}'. Use opamp/ldo/nmos/diode."}
+
+    return {
+        "ok": bool(verification.get("testbench_ok", True)),
+        "part_name": safe_part,
+        "category": cat,
+        "spice_model": spice_model,
+        "verification": verification,
         "notes": notes,
     }

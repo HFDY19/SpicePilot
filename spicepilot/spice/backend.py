@@ -111,7 +111,7 @@ def _normalize_netlist(netlist: str, analysis_override: str | None = None) -> st
         cleaned = []
         for line in lines:
             low = line.strip().lower()
-            if low.startswith((".ac ", ".tran ", ".dc ", ".op")):
+            if low.startswith((".ac ", ".tran ", ".dc ", ".op", ".noise ")):
                 cleaned.append(f"* [overridden] {line}")
             else:
                 cleaned.append(line)
@@ -142,7 +142,7 @@ class _ResidentDllWorker:
             [sys.executable, "-m", "spicepilot.spice._dll_worker", "--daemon", dll_path],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
             cwd=str(Path(__file__).resolve().parents[2]),
@@ -222,30 +222,43 @@ class _ResidentDllPool:
     def __init__(self, max_workers: int = 4) -> None:
         self._max_workers = max_workers
         self._lock = threading.Lock()
+        self._sem = threading.Semaphore(self._max_workers)
         self._pools: dict[str, queue.LifoQueue[_ResidentDllWorker]] = {}
 
     def acquire(self, dll_path: str) -> _ResidentDllWorker:
-        with self._lock:
-            q = self._pools.setdefault(dll_path, queue.LifoQueue(maxsize=self._max_workers))
-        while True:
-            try:
-                worker = q.get_nowait()
-                if worker.is_alive():
-                    return worker
-                worker.kill()
-            except queue.Empty:
-                return _ResidentDllWorker(dll_path)
+        self._sem.acquire()
+        try:
+            with self._lock:
+                q = self._pools.setdefault(dll_path, queue.LifoQueue(maxsize=self._max_workers))
+            while True:
+                try:
+                    worker = q.get_nowait()
+                    if worker.is_alive():
+                        return worker
+                    worker.kill()
+                except queue.Empty:
+                    return _ResidentDllWorker(dll_path)
+        except BaseException:
+            self._sem.release()
+            raise
 
     def release(self, worker: _ResidentDllWorker) -> None:
-        if not worker.is_alive():
-            worker.kill()
-            return
-        with self._lock:
-            q = self._pools.setdefault(worker.dll_path, queue.LifoQueue(maxsize=self._max_workers))
         try:
-            q.put_nowait(worker)
-        except queue.Full:
-            worker.kill()
+            if not worker.is_alive():
+                worker.kill()
+                return
+            with self._lock:
+                q = self._pools.setdefault(worker.dll_path, queue.LifoQueue(maxsize=self._max_workers))
+            try:
+                q.put_nowait(worker)
+            except queue.Full:
+                worker.kill()
+        finally:
+            self.release_slot()
+
+    def release_slot(self) -> None:
+        """Release a concurrency semaphore slot (used when a poisoned/crashed worker is discarded)."""
+        self._sem.release()
 
     def shutdown(self) -> None:
         with self._lock:
@@ -276,9 +289,17 @@ def _run_via_dll(
         cir_path.write_text(netlist_text, encoding="utf-8")
 
         worker = _WORKER_POOL.acquire(dll_path)
-        ok_reply, poisoned, err_msg = worker.execute(str(cir_path), str(out_path), timeout=timeout)
-        if not poisoned:
-            _WORKER_POOL.release(worker)
+        ok_reply = False
+        poisoned = True
+        err_msg = ""
+        try:
+            ok_reply, poisoned, err_msg = worker.execute(str(cir_path), str(out_path), timeout=timeout)
+        finally:
+            if not poisoned:
+                _WORKER_POOL.release(worker)
+            else:
+                worker.kill()
+                _WORKER_POOL.release_slot()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if not out_path.is_file():
@@ -342,6 +363,8 @@ def _parse_ascii_raw(raw_text: str) -> dict[str, dict[str, np.ndarray]]:
                     plotname = f"tran{plot_idx}"
                 elif "operating" in raw_pn:
                     plotname = f"op{plot_idx}"
+                elif "noise" in raw_pn:
+                    plotname = f"noise{plot_idx}"
                 elif "dc" in raw_pn:
                     plotname = f"dc{plot_idx}"
             elif line.startswith("Flags:"):
