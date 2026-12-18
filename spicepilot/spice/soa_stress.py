@@ -22,31 +22,30 @@ def _get_node_waveform(vecs: dict[str, np.ndarray], node: str, n_pts: int) -> np
     return np.zeros(n_pts, dtype=float)
 
 
-def _infer_rated_voltage(raw_val: str, mpn: str, kind: str) -> float:
+def _infer_rated_voltage(raw_val: str, mpn: str, kind: str) -> tuple[float, str]:
     for text in (raw_val, mpn):
         m = re.search(r"\b(\d+(?:\.\d+)?)\s*V\b", text or "", re.IGNORECASE)
         if m:
-            return float(m.group(1))
+            return float(m.group(1)), "explicit_metadata"
     lcsc = match_lcsc_basic_part(kind, raw_val.split()[0] if raw_val else "")
-    if lcsc.get("rated_v"):
-        return float(lcsc["rated_v"])
-    return 25.0 if kind == "C" else (40.0 if kind == "D" else 50.0)
+    if lcsc.get("found") and lcsc.get("exact_match") and lcsc.get("rated_v"):
+        return float(lcsc["rated_v"]), "catalog_exact"
+    return (25.0 if kind == "C" else (40.0 if kind == "D" else 50.0)), "estimated_default"
 
 
-def _infer_rated_power(raw_val: str, mpn: str, r_ohm: float) -> float:
+def _infer_rated_power(raw_val: str, mpn: str, r_ohm: float) -> tuple[float, str]:
     text = f"{raw_val} {mpn}".upper()
     if "0402" in text:
-        return 0.0625
+        return 0.0625, "explicit_metadata"
     if "0805" in text:
-        return 0.125
+        return 0.125, "explicit_metadata"
     if "1206" in text:
-        return 0.25
+        return 0.25, "explicit_metadata"
     if "2512" in text:
-        return 1.0
-    # Low-ohm load resistors in test circuits often represent power loads unless 0603 specified
+        return 1.0, "explicit_metadata"
     if "0603" in text:
-        return 0.1
-    return 0.125 if r_ohm >= 10.0 else 5.0
+        return 0.1, "explicit_metadata"
+    return (0.125 if r_ohm >= 10.0 else 5.0), "estimated_default"
 
 
 def _get_branch_current(vecs: dict[str, np.ndarray], comp_name: str) -> np.ndarray | None:
@@ -57,15 +56,15 @@ def _get_branch_current(vecs: dict[str, np.ndarray], comp_name: str) -> np.ndarr
     return None
 
 
-def _infer_rated_current(raw_val: str, mpn: str, kind: str) -> float:
+def _infer_rated_current(raw_val: str, mpn: str, kind: str) -> tuple[float, str]:
     for text in (raw_val, mpn):
         m = re.search(r"\b(\d+(?:\.\d+)?)\s*A\b", text or "", re.IGNORECASE)
         if m:
-            return float(m.group(1))
+            return float(m.group(1)), "explicit_metadata"
     lcsc = match_lcsc_basic_part(kind, raw_val.split()[0] if raw_val else "")
-    if lcsc.get("isat_a"):
-        return float(lcsc["isat_a"])
-    return 1.5 if kind == "L" else 1.0
+    if lcsc.get("found") and lcsc.get("exact_match") and lcsc.get("isat_a"):
+        return float(lcsc["isat_a"]), "catalog_exact"
+    return (1.5 if kind == "L" else 1.0), "estimated_default"
 
 
 def _infer_diode_rated_power(raw_val: str, mpn: str) -> float:
@@ -259,6 +258,7 @@ def run_soa_derating_check(
         i_ratio: float | None = None
         p_ratio: float | None = None
         dc_bias_eff_pct: float | None = None
+        rating_source = "not_applicable"
 
         if not pure_ac_only and comp.kind == "R":
             try:
@@ -268,19 +268,22 @@ def run_soa_derating_check(
                     i_rms = v_rms / r_val
                     i_peak = float(np.max(np.abs(i_wave)))
                     p_avg = (v_rms**2) / r_val
-                    p_rated = _infer_rated_power(raw_val_full, mpn, r_val)
+                    p_rated, rating_source = _infer_rated_power(raw_val_full, mpn, r_val)
                     p_ratio = p_avg / p_rated if p_rated > 0 else 0.0
+                    est_tag = "（额定功耗按经验估算，请核实封装规格）" if rating_source == "estimated_default" else ""
                     if p_ratio > 1.0:
                         status = "FAIL"
-                        diag = f"过功率烧毁风险！稳态功耗 {p_avg*1000:.1f} mW 超过额定 {p_rated*1000:.0f} mW ({p_ratio*100:.0f}%)"
+                        diag = f"过功率烧毁风险！稳态功耗 {p_avg*1000:.1f} mW 超过额定 {p_rated*1000:.0f} mW ({p_ratio*100:.0f}%){est_tag}"
                     elif p_ratio > max_p_ratio:
                         status = "WARNING"
-                        diag = f"功耗超出 {int(max_p_ratio*100)}% 降额规范（稳态 {p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW），建议升封装"
+                        diag = f"功耗超出 {int(max_p_ratio*100)}% 降额规范（稳态 {p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW），建议升封装{est_tag}"
+                    elif est_tag:
+                        diag = f"电热应力在估算安全范围内{est_tag}"
             except ValueError:
                 pass
 
         elif not pure_ac_only and comp.kind == "C":
-            v_rated = _infer_rated_voltage(raw_val_full, mpn, "C")
+            v_rated, rating_source = _infer_rated_voltage(raw_val_full, mpn, "C")
             v_ratio = v_peak / v_rated if v_rated > 0 else 0.0
             diel = "C0G" if any(k in raw_val_full.upper() for k in ("C0G", "NP0")) else ("X5R" if "X5R" in raw_val_full.upper() else "X7R")
             try:
@@ -289,22 +292,26 @@ def run_soa_derating_check(
                 dc_bias_eff_pct = bias["effective_pct"]
             except ValueError:
                 dc_bias_eff_pct = 100.0
+            est_tag = "（耐压按经验估算，请核实具体型号耐压）" if rating_source == "estimated_default" else ""
 
             if v_ratio > 1.0:
                 status = "FAIL"
-                diag = f"电容过压击穿风险！峰值 {v_peak:.2f}V 超过额定 {v_rated:.0f}V"
+                diag = f"电容过压击穿风险！峰值 {v_peak:.2f}V 超过额定 {v_rated:.0f}V{est_tag}"
             elif v_ratio > max_v_ratio:
                 status = "WARNING"
-                diag = f"电容耐压裕量不足（峰值 {v_peak:.2f}V / 额定 {v_rated:.0f}V = {v_ratio*100:.0f}% > {int(max_v_ratio*100)}%）"
+                diag = f"电容耐压裕量不足（峰值 {v_peak:.2f}V / 额定 {v_rated:.0f}V = {v_ratio*100:.0f}% > {int(max_v_ratio*100)}%）{est_tag}"
             elif dc_bias_eff_pct is not None and dc_bias_eff_pct < 70.0:
                 status = "WARNING"
-                diag = f"MLCC ({diel}) 直流偏压 {abs(v_dc):.2f}V 下有效容值衰减至 {dc_bias_eff_pct:.1f}%，建议换高耐压或大封装"
+                diag = f"MLCC ({diel}) 直流偏压 {abs(v_dc):.2f}V 下有效容值衰减至 {dc_bias_eff_pct:.1f}%，建议换高耐压或大封装{est_tag}"
+            elif est_tag:
+                diag = f"电热应力在估算安全范围内{est_tag}"
 
         elif not pure_ac_only and comp.kind == "L":
             i_wave = inductor_currents.get(comp.name.upper())
-            i_rated = _infer_rated_current(raw_val_full, mpn, "L")
+            i_rated, rating_source = _infer_rated_current(raw_val_full, mpn, "L")
             lcsc_l = match_lcsc_basic_part("L", comp.value.split()[0])
-            dcr_est = float(lcsc_l.get("dcr") or 0.1)
+            dcr_est = float(lcsc_l.get("dcr") or 0.1) if lcsc_l.get("found") else 0.1
+            est_tag = "（无具体型号元数据，Isat 按 1.5A 经验估算，请核实实选电感规格书）" if rating_source == "estimated_default" else ""
             if i_wave is not None:
                 i_peak = float(np.max(np.abs(i_wave)))
                 i_rms = _steady_rms(i_wave)
@@ -312,17 +319,17 @@ def run_soa_derating_check(
                 i_ratio = i_peak / i_rated if i_rated > 0 else 0.0
                 if i_ratio > 1.0:
                     status = "FAIL"
-                    diag = f"电感磁饱和风险！峰值电流 {i_peak:.2f}A 超过饱和电流 Isat={i_rated:.2f}A ({i_ratio*100:.0f}%)"
+                    diag = f"电感磁饱和风险！峰值电流 {i_peak:.2f}A 超过参考饱和电流 Isat={i_rated:.2f}A ({i_ratio*100:.0f}%){est_tag}"
                 elif i_ratio > 0.80:
                     status = "WARNING"
-                    diag = f"电感电流接近饱和边界（峰值 {i_peak:.2f}A / Isat={i_rated:.2f}A = {i_ratio*100:.0f}% > 80%）"
+                    diag = f"电感电流接近饱和边界（峰值 {i_peak:.2f}A / Isat={i_rated:.2f}A = {i_ratio*100:.0f}% > 80%）{est_tag}"
                 else:
-                    diag = f"电感电流在安全范围内（峰值 {i_peak:.2f}A / Isat={i_rated:.2f}A，稳态 RMS {i_rms:.2f}A）"
+                    diag = f"电感电流在安全范围内（峰值 {i_peak:.2f}A / Isat={i_rated:.2f}A，稳态 RMS {i_rms:.2f}A）{est_tag}"
             else:
                 diag = "未能提取该电感支路电流波形（建议确认网表连接）"
 
         elif not pure_ac_only and comp.kind == "D":
-            v_rated = _infer_rated_voltage(raw_val_full, mpn, "D")
+            v_rated, rating_source = _infer_rated_voltage(raw_val_full, mpn, "D")
             p_rated = _infer_diode_rated_power(raw_val_full, mpn)
             v_rev_peak = float(max(0.0, -np.min(vdiff)))
             v_peak = max(v_peak, v_rev_peak)
@@ -390,7 +397,7 @@ def run_soa_derating_check(
                 diag = f"LDO 功耗偏高（{p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW），建议加散热铜皮或改用 DC-DC"
 
         elif not pure_ac_only and comp.kind in ("M", "Q"):
-            v_rated = _infer_rated_voltage(raw_val_full, mpn, comp.kind)
+            v_rated, rating_source = _infer_rated_voltage(raw_val_full, mpn, comp.kind)
             v_ratio = v_peak / v_rated if v_rated > 0 else 0.0
             if v_ratio > 1.0:
                 status = "FAIL"
@@ -425,6 +432,8 @@ def run_soa_derating_check(
                 "i_ratio_pct": round(i_ratio * 100.0, 1) if i_ratio is not None else None,
                 "p_ratio_pct": round(p_ratio * 100.0, 1) if p_ratio is not None else None,
                 "dc_bias_eff_pct": dc_bias_eff_pct,
+                "rating_source": rating_source,
+                "rating_estimated": rating_source == "estimated_default",
                 "status": status,
                 "diagnosis_zh": diag,
             }

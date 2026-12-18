@@ -215,6 +215,7 @@ class OptimizeRequest(BaseModel):
     netlist: str
     tunable_params: list[dict[str, Any]] | None = None
     objectives: dict[str, dict[str, float]] | None = None
+    spec_bounds: dict[str, dict[str, float]] | None = None
     goal: str = ""
     output_node: str = "out"
     input_node: str | None = None
@@ -229,6 +230,9 @@ class BomDiffRequest(BaseModel):
     series: str = "E24"
     soa_result: dict[str, Any] | None = None
     rca_result: dict[str, Any] | None = None
+    spec_bounds: dict[str, dict[str, float]] | None = None
+    output_node: str | None = None
+    input_node: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -643,6 +647,7 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
                     snap_e_series=req.snap_e_series,
                     max_evals=req.max_evals,
                     prefer_lcsc_basic=req.prefer_lcsc_basic,
+                    spec_bounds=req.spec_bounds or (inferred["spec_bounds"] if inferred else None),
                     dll_override=config.ngspice_dll_path,
                     bin_override=config.ngspice_bin_path,
                 )
@@ -666,6 +671,11 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
             series=req.series or "E24",
             soa_result=req.soa_result,
             rca_result=req.rca_result,
+            spec_bounds=req.spec_bounds,
+            output_node=_clean_opt(req.output_node),
+            input_node=_clean_opt(req.input_node),
+            dll_override=config.ngspice_dll_path,
+            bin_override=config.ngspice_bin_path,
         )
 
     @app.post("/api/agent/stream")

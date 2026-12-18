@@ -580,7 +580,15 @@ def resolve_and_complete_models(
         )
 
         if already_defined:
-            present.append({"designator": ref, "model": raw_model, "status": "existing_or_custom_lib"})
+            present.append(
+                {
+                    "designator": ref,
+                    "model": raw_model,
+                    "status": "existing_or_custom_lib",
+                    "model_tier": "vendor_or_user_lib",
+                    "scope_and_limitations": "来自当前网表或用户外挂 .lib 定义，精度取决于源模型",
+                }
+            )
             out_lines.append(line)
             continue
 
@@ -592,6 +600,22 @@ def resolve_and_complete_models(
             out_lines.append(" ".join(parts))
             if canonical not in needed_lib_keys:
                 needed_lib_keys.append(canonical)
+            cat = MODEL_LIBRARY[canonical].get("category", "")
+            if "fallback" in reason:
+                tier = "generic_fallback"
+                scope_note = "通用理想估算宏模型（仅用于连通性探索，未建模具体批次/封装寄生与非线性效应）"
+            elif cat == "opamp_5p":
+                tier = "behavioral_5p"
+                scope_note = "5 脚行为级运放宏模型（含 GBW/失调/轨摆幅削波；未建模共模输入超限与压摆率非线性）"
+            elif cat == "switch":
+                tier = "behavioral_macro"
+                scope_note = "理想受控开关宏模型（固定占空比开环近似；未建模死区/开关损耗与闭环稳压反馈）"
+            elif MODEL_LIBRARY[canonical]["kind"] == "model":
+                tier = "spice_compact_model"
+                scope_note = "标准 SPICE 器件级 .model（基于典型手册参数；未建模封装引线寄生电感与批次离散）"
+            else:
+                tier = "behavioral_macro"
+                scope_note = "行为级宏模型（适用于功能与趋势仿真；实板前建议核对厂商 SPICE .lib 与实测）"
             injected.append(
                 {
                     "designator": ref,
@@ -599,6 +623,8 @@ def resolve_and_complete_models(
                     "resolved_model": canonical,
                     "match_reason": reason,
                     "kind": MODEL_LIBRARY[canonical]["kind"],
+                    "model_tier": tier,
+                    "scope_and_limitations": scope_note,
                     "description": MODEL_LIBRARY[canonical]["description"],
                 }
             )

@@ -497,19 +497,24 @@ def test_round3_5p_clipping_esym_soa_pcb_pm_lcsc_and_21_mcp_tools(tmp_path: Path
     assert m_closed["phase_margin_deg"] is None and m_closed["phase_at_0db_deg"] is not None
     assert m_open["phase_margin_deg"] is not None and m_open["is_loop_gain"] is True
 
-    # 6. LCSC 3k typo fix, SOA/Temp-RCA BOM linkage (C0G + higher-W resistor), honest modified fee count
-    assert match_lcsc_basic_part("R", "3k")["lcsc_part"] == "C22976"
+    # 6. Verified LCSC catalog matches, honest modified fee count, and strict Temp-RCA C0G non-substitution
+    assert match_lcsc_basic_part("R", "3k")["lcsc_part"] == "C4211"
     assert match_lcsc_basic_part("R", "3.3k")["lcsc_part"] == "C22978"
+    assert match_lcsc_basic_part("R", "27k")["lcsc_part"] == "C22967"
     topo1 = load_lceda_file(LCEDA_DIR / "case1_rc_filter_sch.json")
     conv1 = topology_to_spice(topo1, goal=topo1["default_goal"])
-    tuned1, _ = update_netlist_values(conv1["spice_netlist"], {"R1": "1.6k"})
+    tuned1, _ = update_netlist_values(conv1["spice_netlist"], {"R1": "5.1k", "C1": "33n"})
     b1 = search_failure_boundaries(tuned1, topo1["spec_bounds"], output_node="vout", input_node="vin")
     rca1 = localize_root_cause(tuned1, b1, topo1["spec_bounds"], topology_map=conv1["component_map"])
     bom_unchanged = generate_bom_diff(conv1["spice_netlist"], conv1["spice_netlist"], series="E24")
     assert bom_unchanged["estimated_extended_fee_saved_cny"] == 0.0
     bom1 = generate_bom_diff(conv1["spice_netlist"], tuned1, series="E24", rca_result=rca1)
     c1_row = next(r for r in bom1["rows"] if r["designator"] == "C1")
-    assert c1_row["dielectric"] == "C0G" and "温漂RCA推荐升级C0G" in c1_row["procurement_note"]
+    # P0-1: 33nF MUST NOT be silently substituted with a 47nF part!
+    assert c1_row["catalog_value"] == "33n" and c1_row["lcsc_part"] == "C21117"
+    assert c1_row["supplier_writeback_allowed"] is False  # non-basic / C0G unavailable
+    r1_row = next(r for r in bom1["rows"] if r["designator"] == "R1")
+    assert r1_row["lcsc_part"] == "C23186" and r1_row["basic_library"] is True
     assert bom1["estimated_extended_fee_saved_cny"] == 20.0
 
     # 7. Agent 16 tools + MCP 21 tools sync verification
@@ -518,7 +523,7 @@ def test_round3_5p_clipping_esym_soa_pcb_pm_lcsc_and_21_mcp_tools(tmp_path: Path
     rt_soa = rt.execute("run_soa_check", {})
     assert rt_soa["ok"] is True and rt.last_soa_result is not None
     rt_lcsc = rt.execute("match_lcsc_basic", {"kind": "R", "value_str": "3k"})
-    assert rt_lcsc["lcsc_part"] == "C22976"
+    assert rt_lcsc["lcsc_part"] == "C4211"
 
     async def _list_mcp_names() -> list[str]:
         if hasattr(mcp, "list_tools"):
@@ -528,6 +533,117 @@ def test_round3_5p_clipping_esym_soa_pcb_pm_lcsc_and_21_mcp_tools(tmp_path: Path
     mcp_names = asyncio.run(_list_mcp_names())
     assert len(mcp_names) == 21
     assert {"spice_soa_check", "spice_lcsc_match", "spice_slice_topology", "spice_synthesize_model", "spice_pcb_parasitics"}.issubset(set(mcp_names))
+
+
+def test_audit_p0_1_through_p0_5_and_p1_regressions() -> None:
+    """Lock in all P0-1..P0-5 and P1 audit findings as strict automated regressions."""
+    from spicepilot.spice import (
+        estimate_trace_parasitics,
+        infer_goal_plan,
+        match_lcsc_basic_part,
+        optimize_circuit_parameters,
+        resolve_effective_spec,
+        run_soa_derating_check,
+    )
+
+    # P0-1: Strict rating filters (NEVER fall back to weaker parts) + no approximate substitution
+    m_v100 = match_lcsc_basic_part("C", "100n", min_voltage_v=100.0)
+    assert m_v100["found"] is False and m_v100["lcsc_part"] == "" and m_v100["unmet_constraints"]
+    m_p2w = match_lcsc_basic_part("R", "10", min_power_w=2.0)
+    assert m_p2w["found"] is False and m_p2w["lcsc_part"] == "" and m_p2w["unmet_constraints"]
+    m_l160 = match_lcsc_basic_part("L", "160u")
+    assert m_l160["found"] is False and m_l160["lcsc_part"] == "" and m_l160["supplier_writeback_allowed"] is False
+    assert m_l160["approximate_candidate"] is not None
+    m_c33_c0g = match_lcsc_basic_part("C", "33n", prefer_c0g=True)
+    assert m_c33_c0g["spice_value"] == "33n" and m_c33_c0g["c0g_unavailable"] is True
+
+    # P0-2: Unified natural-language goal parsing & explicit override priority
+    rc_net = (ROOT / "examples" / "rc_lowpass.cir").read_text(encoding="utf-8")
+    p_tol5 = infer_goal_plan(rc_net, "截止频率 1 kHz ±5%")
+    assert p_tol5["spec_bounds"]["f_3db_hz"] == {"min": 950.0, "max": 1050.0}
+    p_gain = infer_goal_plan(rc_net, "增益 20 dB ±0.1 dB")
+    assert p_gain["spec_bounds"]["dc_gain_db"] == {"min": 19.9, "max": 20.1}
+    p_bw_min = infer_goal_plan(rc_net, "带宽不低于 100 kHz")
+    assert p_bw_min["spec_bounds"]["f_3db_hz"] == {"min": 100000.0}
+    assert "max" not in p_bw_min["spec_bounds"]["f_3db_hz"]
+    p_buck = infer_goal_plan(rc_net, "输出 3.3 V，纹波 ≤20 mV")
+    assert p_buck["spec_bounds"]["v_steady_mean_v"]["min"] < 3.3 < p_buck["spec_bounds"]["v_steady_mean_v"]["max"]
+    assert p_buck["spec_bounds"]["ripple_mv"] == {"max": 20.0}
+
+    topo1 = load_lceda_file(LCEDA_DIR / "case1_rc_filter_sch.json")
+    conv1 = topology_to_spice(topo1, goal="截止频率 2 kHz")
+    eff_2k = resolve_effective_spec(
+        goal="截止频率 2 kHz",
+        netlist=conv1["spice_netlist"],
+        preset_spec_bounds=topo1["spec_bounds"],
+        preset_objectives=topo1["objectives"],
+        preset_tunable_params=topo1["tunable_params"],
+        explicit_goal_override=True,
+    )
+    assert eff_2k["explicit_goal_override"] is True
+    assert eff_2k["spec_bounds"]["f_3db_hz"] == {"min": 1840.0, "max": 2160.0}
+    assert eff_2k["objectives"]["f_3db_hz"]["target"] == 2000.0
+
+    # P0-4: Strict E-series parameter bounds + separated status reporting
+    opt_tight = optimize_circuit_parameters(
+        rc_net,
+        tunable_params=[{"name": "R1", "min": "5k", "max": "5.2k"}],
+        objectives={"f_3db_hz": {"target": 2000.0}},
+        spec_bounds={"f_3db_hz": {"min": 1840.0, "max": 2160.0}},
+        output_node="out",
+        snap_e_series="E24",
+        max_evals=12,
+    )
+    assert opt_tight["simulation_ok"] is True
+    assert opt_tight["params_valid"] is True
+    # Must pick 5.1k (strictly within [5k, 5.2k]), NEVER 4.7k!
+    assert opt_tight["changes"][0]["new"] == "5.1k"
+    assert opt_tight["nominal_passed"] is False
+    assert opt_tight["can_auto_apply"] is False
+
+    opt_empty_range = optimize_circuit_parameters(
+        rc_net,
+        tunable_params=[{"name": "R1", "min": "5.01k", "max": "5.05k"}],
+        objectives={"f_3db_hz": {"target": 2000.0}},
+        output_node="out",
+        snap_e_series="E24",
+        max_evals=10,
+    )
+    assert opt_empty_range["ok"] is False
+    assert opt_empty_range["params_valid"] is False
+    assert opt_empty_range["feasible"] is False
+    assert opt_empty_range["changes"] == []
+
+    # P0-5: Missing pin nets must STOP auto-optimization & NEVER merge onto shared 'NC'
+    broken_topo = {
+        "document_name": "MissingNets.esch",
+        "components": [
+            {"primitiveId": "p1", "designator": "R1", "value": "10k", "pins": [{"pinNumber": "1", "net": ""}, {"pinNumber": "2", "net": ""}]},
+            {"primitiveId": "p2", "designator": "C1", "value": "100n", "pins": [{"pinNumber": "1", "net": ""}, {"pinNumber": "2", "net": "GND"}]},
+        ],
+    }
+    conv_broken = topology_to_spice(broken_topo, goal="截止频率 1 kHz")
+    assert conv_broken["ok"] is False
+    assert conv_broken["topology_valid"] is False
+    assert conv_broken["can_auto_optimize"] is False
+    assert conv_broken["can_writeback"] is False
+    assert len(conv_broken["missing_pin_connections"]) == 3
+    assert "R1 NC NC" not in conv_broken["spice_netlist"]
+
+    # P1: Model tier metadata, SOA rating_source transparency, segmented temp ranges, multi-rail supply, PCB assumptions
+    topo2 = load_lceda_file(LCEDA_DIR / "case2_lm358_amp_sch.json")
+    conv2 = topology_to_spice(topo2, goal=topo2["default_goal"])
+    assert conv2["model_completion"]["models_injected"][0]["model_tier"] == "behavioral_5p"
+    assert conv2["model_completion"]["models_injected"][0]["scope_and_limitations"]
+
+    buck_160 = (ROOT / "examples" / "buck_converter.cir").read_text(encoding="utf-8").replace("22u", "160u", 1)
+    soa_160 = run_soa_derating_check(buck_160)
+    l1_160 = next(it for it in soa_160["items"] if it["designator"] == "L1")
+    assert l1_160["rating_source"] == "estimated_default" and l1_160["rating_estimated"] is True
+
+    pcb_est = estimate_trace_parasitics(30.0, 0.3, 1.0, 2)
+    assert "assumptions" in pcb_est and "stackup" in pcb_est["assumptions"]
+
 
 
 

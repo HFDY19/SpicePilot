@@ -39,6 +39,15 @@ def estimate_trace_parasitics(
         "L_spice": format_eng_value(l_nh * 1e-9, sig_figs=3),
         "R_spice": format_eng_value(r_ohm, sig_figs=3),
         "C_spice": format_eng_value(c_pf * 1e-12, sig_figs=3),
+        "assumptions": {
+            "stackup": "FR4 1.6mm 标准微带线近似 (Er≈4.4)",
+            "copper_oz": oz,
+            "length_mm": round(length, 2),
+            "width_mm": round(width, 3),
+            "vias": n_vias,
+            "model_scope": "单段集总 R-L-C 寄生估算（~0.85 nH/mm + 0.6 nH/via）",
+            "unmodeled_effects": "未建模完整地平面回流路径、相邻走线互耦与分支拓扑色散",
+        },
     }
 
 

@@ -300,6 +300,23 @@ def search_failure_boundaries(
 
     temp_points.sort(key=lambda x: x["temp_c"])
     passing_temps = [p["temp_c"] for p in temp_points if p["passed"]]
+
+    # P1: Segment contiguous passing temperature intervals so a mid-range failure is NEVER merged into one safe range!
+    safe_ranges_c: list[list[float]] = []
+    cur_start: float | None = None
+    cur_end: float | None = None
+    for pt in temp_points:
+        if pt["passed"]:
+            if cur_start is None:
+                cur_start = pt["temp_c"]
+            cur_end = pt["temp_c"]
+        else:
+            if cur_start is not None and cur_end is not None:
+                safe_ranges_c.append([cur_start, cur_end])
+            cur_start, cur_end = None, None
+    if cur_start is not None and cur_end is not None:
+        safe_ranges_c.append([cur_start, cur_end])
+
     worst_temp_pt = max(temp_points, key=lambda p: (p["violation"], abs(p["temp_c"] - 25.0)))
     probe_temp = worst_temp_pt["temp_c"] if abs(worst_temp_pt["temp_c"] - 25.0) >= 15.0 else temp_max
 
@@ -331,7 +348,9 @@ def search_failure_boundaries(
 
     temp_result = {
         "passed_all": all(p["passed"] for p in temp_points),
-        "safe_range_c": [min(passing_temps), max(passing_temps)] if passing_temps else None,
+        "safe_range_c": safe_ranges_c[0] if len(safe_ranges_c) == 1 else ([min(passing_temps), max(passing_temps)] if passing_temps and not safe_ranges_c else (safe_ranges_c[0] if safe_ranges_c else None)),
+        "safe_ranges_c": safe_ranges_c,
+        "has_discontinuous_pass_bands": len(safe_ranges_c) > 1,
         "failure_threshold_c": failure_threshold_c,
         "failure_thresholds_c": failure_thresholds_c,
         "worst_temp_c": worst_temp_pt["temp_c"],
@@ -582,14 +601,18 @@ def search_failure_boundaries(
     safe_scales = [p["tol_scale"] for p in corner_points if p["passed"]]
     worst_side = wc_1x_high if not wc_1x_high.get("passed", True) else wc_1x_low
 
-    # Input Supply Line Regulation (±10% DC supply voltage check)
-    supply_line: dict[str, Any] = {"found": False, "points": []}
+    # P1: Multi-rail Supply Line Regulation (±10% DC supply voltage check across ALL DC rails)
+    supply_line: dict[str, Any] = {"found": False, "rails": [], "points": []}
     dc_sources = [c for c in summary.components if c.kind == "V" and "DC" in c.value.upper() and "AC" not in c.value.upper()]
     if dc_sources:
-        vsrc = dc_sources[0]
-        m_dc = re.search(r"DC\s+([+-]?\d+(?:\.\d+)?)", vsrc.value, re.IGNORECASE)
-        if m_dc:
+        rails_results: list[dict[str, Any]] = []
+        for vsrc in dc_sources:
+            m_dc = re.search(r"DC\s+([+-]?\d+(?:\.\d+)?)", vsrc.value, re.IGNORECASE)
+            if not m_dc:
+                continue
             v_nom = float(m_dc.group(1))
+            if abs(v_nom) < 1e-6:
+                continue
             s_pts: list[dict[str, Any]] = []
             for factor in (0.9, 1.0, 1.1):
                 new_v = f"DC {v_nom * factor:.4g}"
@@ -603,12 +626,24 @@ def search_failure_boundaries(
                 mp_s = extract_metrics(sim_s, output_node=output_node, input_node=input_node).get("primary", {}) if sim_s.ok else {}
                 ok_s, fail_s = _metric_passes_bounds(mp_s, spec_bounds) if sim_s.ok else (False, ["sim_failed"])
                 s_pts.append({"factor": factor, "voltage_v": round(v_nom * factor, 3), "passed": ok_s, "failures": fail_s, "primary": mp_s})
+            rails_results.append(
+                {
+                    "source": vsrc.name,
+                    "nominal_v": v_nom,
+                    "passed_all": all(p["passed"] for p in s_pts),
+                    "failures_summary": [f"{p['voltage_v']}V: {', '.join(p['failures'])}" for p in s_pts if not p["passed"]],
+                    "points": s_pts,
+                }
+            )
+        if rails_results:
+            primary_rail = rails_results[0]
             supply_line = {
                 "found": True,
-                "source": vsrc.name,
-                "nominal_v": v_nom,
-                "passed_all": all(p["passed"] for p in s_pts),
-                "points": s_pts,
+                "source": primary_rail["source"],
+                "nominal_v": primary_rail["nominal_v"],
+                "passed_all": all(r["passed_all"] for r in rails_results),
+                "rails": rails_results,
+                "points": primary_rail["points"],
             }
 
     tol_result = {
@@ -927,12 +962,23 @@ def export_reproducible_project(
     if model_completion and model_completion.get("model_lib_text"):
         _write("models.lib", model_completion["model_lib_text"])
 
+    eff_spec_bounds = (
+        (boundary_after or {}).get("spec_bounds")
+        or (boundary_before or {}).get("spec_bounds")
+        or (topology or {}).get("spec_bounds")
+        or {}
+    )
     bom = generate_bom_diff(
         initial_netlist,
         final_netlist,
         series=e_series,
         include_virtual=False,
         rca_result=rca_result,
+        spec_bounds=eff_spec_bounds or None,
+        output_node=output_node,
+        input_node=input_node,
+        dll_override=dll_override,
+        bin_override=bin_override,
     )
     _write("bom_eco.csv", bom["csv"])
     _write("bom_eco.md", bom["markdown"])
@@ -978,15 +1024,31 @@ for label, fname in [("Baseline (initial.cir)", "initial.cir"), ("Optimized (fin
 '''
     _write("reproduce.py", repro_script)
 
-    # Full Markdown Engineering Report with Before/After Metrics Table + Boundary Table + 3-Axis RCA
+    # Full Markdown Engineering Report with Acceptance Specs, Assumptions, Metrics, Boundaries & 3-Axis RCA
     md_parts = [
         f"# SpicePilot 可复现仿真工程报告 · `{folder_name}`",
         "",
         f"- **验证目标**: {goal}",
         f"- **观测输出节点**: `{output_node}`" + (f" | **输入节点**: `{input_node}`" if input_node else ""),
         f"- **标准器件系列**: `{e_series}`",
+        f"- **仿真后端**: `{sim_final.backend if sim_final.ok else 'ngspice'}` | **报告生成时间**: `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`",
         "",
     ]
+    if eff_spec_bounds:
+        md_parts.extend([
+            "## 0. 生效验收规格与仿真假设",
+            "",
+            "| 验收指标 | 下限 (min) | 上限 (max) |",
+            "|----------|------------|------------|",
+        ])
+        for sk, sb in eff_spec_bounds.items():
+            md_parts.append(f"| `{sk}` | `{sb.get('min', '-')}` | `{sb.get('max', '-')}` |")
+        tol_cfg = ((boundary_after or boundary_before or {}).get("tolerance") or {}).get("tolerances") or {"R_pct": 5.0, "C_pct": 10.0, "L_pct": 10.0}
+        md_parts.extend([
+            "",
+            f"> **默认仿真假设**：温度扫描 `-40°C~125°C`（电阻 `tc1=+100ppm/°C`，X7R 电容抛物线温漂，C0G 近似零温漂）；默认容差 `R ±{tol_cfg.get('R_pct')}% / C ±{tol_cfg.get('C_pct')}% / L ±{tol_cfg.get('L_pct')}%`；供电波动扫描 `±10%`。各项结果仅反映当前 SPICE 模型与假设条件。",
+            "",
+        ])
 
     # Section 1: Before vs After Core Metrics Table
     metric_keys = [
@@ -1018,20 +1080,35 @@ for label, fname in [("Baseline (initial.cir)", "initial.cir"), ("Optimized (fin
             "| 边界维度 | 修正前 (Baseline) | 修正后 (Tuned) |",
             "|----------|-------------------|----------------|",
             f"| 标称工况达标 | `{(bb.get('nominal') or {}).get('passed')}` | **`{(ba.get('nominal') or {}).get('passed')}`** |",
-            f"| 安全温度区间 (°C) | `{(bb.get('temperature') or {}).get('safe_range_c')}` | **`{(ba.get('temperature') or {}).get('safe_range_c')}`** |",
-            f"| 温度越界阈值 (°C) | `{(bb.get('temperature') or {}).get('failure_threshold_c')}` | **`{(ba.get('temperature') or {}).get('failure_threshold_c')}`** |",
+            f"| 安全温度区间 (°C) | `{(bb.get('temperature') or {}).get('safe_ranges_c') or (bb.get('temperature') or {}).get('safe_range_c')}` | **`{(ba.get('temperature') or {}).get('safe_ranges_c') or (ba.get('temperature') or {}).get('safe_range_c')}`** |",
+            f"| 温度越界阈值 (°C) | `{(bb.get('temperature') or {}).get('failure_thresholds_c') or (bb.get('temperature') or {}).get('failure_threshold_c')}` | **`{(ba.get('temperature') or {}).get('failure_thresholds_c') or (ba.get('temperature') or {}).get('failure_threshold_c')}`** |",
             f"| 极限负载安全范围 | `{(bb.get('load') or {}).get('safe_range')}` | **`{(ba.get('load') or {}).get('safe_range')}`** |",
             f"| 负载越界阈值 | `{(bb.get('load') or {}).get('failure_threshold_value')}` | **`{(ba.get('load') or {}).get('failure_threshold_value')}`** |",
+            f"| 供电 ±10% 稳压检查 | `{(bb.get('supply_line') or {}).get('passed_all', '-')}` | **`{(ba.get('supply_line') or {}).get('passed_all', '-')}`** |",
             f"| 双边 1x 容差最坏角 | `{(bb.get('tolerance') or {}).get('passed_worst_case')}` | **`{(ba.get('tolerance') or {}).get('passed_worst_case')}`** |",
             f"| 最大安全容差倍率 | `{(bb.get('tolerance') or {}).get('max_safe_tol_scale')}x` | **`{(ba.get('tolerance') or {}).get('max_safe_tol_scale')}x`** |",
             "",
         ])
+        s_rails = (ba.get("supply_line") or {}).get("rails") or []
+        if s_rails:
+            md_parts.extend([
+                "### 2.1 供电电压 ±10% 工况明细",
+                "| 电源轨 | 标称电压 | 全工况达标 | 越界详情 |",
+                "|--------|----------|------------|----------|",
+            ])
+            for sr in s_rails:
+                f_str = "；".join(sr.get("failures_summary") or []) or "全部通过"
+                md_parts.append(f"| `{sr['source']}` | `{sr['nominal_v']} V` | `{sr['passed_all']}` | {f_str} |")
+            md_parts.append("")
 
     if model_completion and model_completion.get("models_injected"):
-        md_parts.append("## 3. SPICE 器件模型自动补全与校验")
+        md_parts.append("## 3. SPICE 器件模型自动补全、精度层级与局限")
         for item in model_completion["models_injected"]:
+            tier_s = item.get("model_tier", "behavioral_macro")
+            lim_s = item.get("scope_and_limitations", "")
             md_parts.append(
-                f"- `{item['designator']}`: `{item['raw_model']}` → **`{item['resolved_model']}`** ({item['description']})"
+                f"- `{item['designator']}`: `{item['raw_model']}` → **`{item['resolved_model']}`** "
+                f"[`{tier_s}`] — {item['description']}" + (f"（{lim_s}）" if lim_s else "")
             )
         md_parts.append("")
 

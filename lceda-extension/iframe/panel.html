@@ -311,7 +311,8 @@
           <span id="chartTitle">实时波形 / 波特图分析仪</span>
           <div class="row">
             <button id="btnHighlightTop" class="btn btn-xs btn-amber" disabled>🎯 高亮根因器件与网络</button>
-            <button id="btnWriteBack" class="btn btn-xs btn-green" disabled>✍️ 一键回写参数到嘉立创原理图</button>
+            <button id="btnWriteBack" class="btn btn-xs btn-green" disabled title="仅在标称与边界验证通过后可预览并回写">✍️ 预览并回写原理图</button>
+            <button id="btnUndoWriteBack" class="btn btn-xs" style="display:none;" title="恢复上一次原理图回写前的器件值与属性">↩ 撤销回写</button>
             <button id="btnExportZip" class="btn btn-xs btn-primary" disabled>📦 导出可复现工程 (.zip)</button>
           </div>
         </div>
@@ -427,6 +428,23 @@
     </div>
   </div>
 
+  <!-- P0-3 Writeback Verification & Confirmation Preview Modal -->
+  <div id="writebackModal" class="modal-bg">
+    <div class="modal" style="width:520px;">
+      <div class="card-title">
+        <span>✍️ 原理图回写前核验与变更预览</span>
+        <button id="btnCloseWriteback" class="btn btn-xs">✕</button>
+      </div>
+      <div id="wbMetaInfo" style="font-size:11px; color:var(--cyan); line-height:1.5;"></div>
+      <div id="wbPreviewBody" class="log-box" style="max-height:200px;"></div>
+      <div id="wbWarnMsg" style="font-size:11px; color:var(--amber);"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button id="btnCancelWriteback" class="btn">取消</button>
+        <button id="btnConfirmWriteback" class="btn btn-green">✓ 确认核对并写入嘉立创原理图</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Bridge & Multi-Model Config Modal -->
   <div id="configModal" class="modal-bg">
     <div class="modal">
@@ -499,9 +517,34 @@
     rcaResult: null,
     latestChanges: [],
     lastReportMd: "",
+    topologyValid: true,
+    missingPinConnections: [],
+    lastOptVerified: false,
+    boundaryVerifiedNetlist: "",
+    lastWriteSnapshot: [],
+    capturedDocName: "",
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function updateWriteBackButtonState() {
+    const boundaryOk = Boolean(
+      state.boundaryAfter &&
+      state.boundaryAfter.nominal &&
+      state.boundaryAfter.nominal.passed === true &&
+      state.boundaryVerifiedNetlist === state.currentNetlist
+    );
+    const canWrite = Boolean(
+      state.topologyValid &&
+      state.latestChanges.length > 0 &&
+      state.lastOptVerified &&
+      boundaryOk
+    );
+    $("btnWriteBack").disabled = !canWrite;
+    if ($("btnUndoWriteBack")) {
+      $("btnUndoWriteBack").style.display = state.lastWriteSnapshot.length > 0 ? "inline-flex" : "none";
+    }
+  }
 
   function escHtml(str) {
     return String(str ?? "")
@@ -696,8 +739,16 @@
     state.componentMap = res.component_map || {};
     state.spiceToDesignator = res.spice_to_designator || {};
     state.modelCompletion = res.model_completion || null;
+    state.topologyValid = res.topology_valid !== false;
+    state.missingPinConnections = res.missing_pin_connections || [];
+    state.capturedDocName = res.document_name || "";
     state.initialNetlist = res.spice_netlist || "";
     state.currentNetlist = res.spice_netlist || "";
+    state.boundaryBefore = null;
+    state.boundaryAfter = null;
+    state.boundaryVerifiedNetlist = "";
+    state.lastOptVerified = false;
+    state.latestChanges = [];
     $("netlistInput").value = state.currentNetlist;
     $("outNodeInput").value = res.output_node || "vout";
     $("inNodeInput").value = res.input_node || "vin";
@@ -717,11 +768,26 @@
     }
 
     const noteLines = [...(res.notes || ["拓扑解析完成"]), ...(inferred.notes || [])];
+    if ((inferred.default_assumptions || []).length) {
+      noteLines.push("【默认假设】" + inferred.default_assumptions.join("；"));
+    }
+    if ((inferred.unrecognized_clauses || []).length) {
+      noteLines.push("【未识别条款(请手工核对)】" + inferred.unrecognized_clauses.join("；"));
+    }
+    if (!state.topologyValid) {
+      noteLines.unshift("⚠️ 【拓扑连接缺失，已停止自动优化与回写】" + (res.topology_errors || []).join("；"));
+    }
     $("modelNotice").textContent = noteLines.join("\n");
-    $("btnExportZip").disabled = false;
+    $("btnSciPyFix").disabled = !state.topologyValid;
+    $("btnAiFix").disabled = !state.topologyValid;
+    $("btnExportZip").disabled = !state.topologyValid;
+    updateWriteBackButtonState();
 
     renderModelTable(res.model_completion);
-    if (res.model_completion && (res.model_completion.models_unresolved || []).length > 0) {
+    if (!state.topologyValid) {
+      switchTab("log");
+      appendLog("[P0-5 拓扑拦截] " + (res.topology_errors || []).join("；"));
+    } else if (res.model_completion && (res.model_completion.models_unresolved || []).length > 0) {
       switchTab("models");
     } else {
       await runQuickSimulate(true);
@@ -827,12 +893,14 @@
       });
       if (!state.boundaryBefore) state.boundaryBefore = res.boundaries;
       state.boundaryAfter = res.boundaries;
+      state.boundaryVerifiedNetlist = state.currentNetlist;
       state.rcaResult = res.rca;
 
       renderBoundaryCards(res.boundaries);
       renderRcaTable(res.rca);
       $("btnHighlightTop").disabled = false;
       $("btnExportZip").disabled = false;
+      updateWriteBackButtonState();
       switchTab("rca");
       edaToast("极限边界搜索与根因定位完成！");
     } catch (err) {
@@ -848,7 +916,10 @@
     $("kpiTempVal").textContent = t.passed_all
       ? "全温区达标 ✓"
       : (t.failure_threshold_c !== null && t.failure_threshold_c !== undefined ? `越界阈值 ${t.failure_threshold_c}°C` : `最差 ${t.worst_temp_c}°C`);
-    $("kpiTempSub").textContent = t.safe_range_c ? `安全温区 ${t.safe_range_c[0]}°C ~ ${t.safe_range_c[1]}°C` : "当前参数全温区未达标，需闭环修正";
+    const ranges = t.safe_ranges_c || (t.safe_range_c ? [t.safe_range_c] : []);
+    $("kpiTempSub").textContent = ranges.length
+      ? "安全温区 " + ranges.map((r) => `${r[0]}~${r[1]}°C`).join(" / ")
+      : "当前参数全温区未达标，需闭环修正";
 
     const l = b.load || {};
     $("kpiLoad").className = "kpi-box " + (!l.found ? "" : (l.passed_all ? "pass" : "fail"));
@@ -917,7 +988,14 @@
 
   // Deterministic SciPy Closed-Loop Fix (No API Key Needed)
   async function runSciPyFix() {
+    if (!state.topologyValid) {
+      appendLog("[P0-5 阻断] 当前原理图存在缺失网络引脚，禁止自动优化。请补全原理图连线后重新读取。");
+      switchTab("log");
+      return;
+    }
     state.currentNetlist = $("netlistInput").value;
+    state.lastOptVerified = false;
+    updateWriteBackButtonState();
     $("btnSciPyFix").disabled = true;
     appendLog("[闭环寻优] 启动 SciPy + ngspice 物理闭环自动寻优...");
     switchTab("log");
@@ -929,6 +1007,7 @@
           goal: $("goalInput").value,
           tunable_params: state.tunableParams.length ? state.tunableParams : null,
           objectives: Object.keys(state.objectives).length ? state.objectives : null,
+          spec_bounds: Object.keys(state.specBounds).length ? state.specBounds : null,
           output_node: $("outNodeInput").value.trim() || "vout",
           input_node: $("inNodeInput").value.trim() || null,
           snap_e_series: $("eSeriesSelect").value,
@@ -936,20 +1015,31 @@
           max_evals: 28,
         }),
       });
-      if (!res.ok) throw new Error(res.error || "寻优失败");
+      if (!res.ok || res.params_valid === false) {
+        appendLog(`[寻优未应用] 仿真=${res.simulation_ok} | 参数合法=${res.params_valid} | 原因：${res.infeasible_reason || res.error || "寻优失败"}`);
+        return;
+      }
       state.currentNetlist = res.final_netlist;
+      state.lastOptVerified = Boolean(res.params_valid && res.nominal_passed);
       $("netlistInput").value = res.final_netlist;
       state.baselineChart = res.baseline_chart;
       state.currentChart = res.final_chart;
       drawCanvas(res.final_chart, res.baseline_chart);
-      appendLog(`[闭环寻优完成] 仿真次数=${res.evaluations} | Loss: ${res.baseline_loss} -> ${res.final_loss}`);
+      appendLog(
+        `[闭环寻优完成] 仿真=${res.evaluations}次 | 参数合法=${res.params_valid} | 标称达标=${res.nominal_passed} | Loss: ${res.baseline_loss} -> ${res.final_loss}`
+      );
+      if (res.infeasible_reason) {
+        appendLog(`[约束提醒] ${res.infeasible_reason}`);
+      }
       appendLog(`[器件变更] ${JSON.stringify(res.changes)}`);
-      await refreshBomDiff();
+      // P0-3 order: verify boundary + RCA FIRST, then refresh BOM diff using the same verified result!
       await runBoundaryAndRca();
+      await refreshBomDiff();
     } catch (err) {
       appendLog("[寻优错误] " + err.message);
     } finally {
-      $("btnSciPyFix").disabled = false;
+      $("btnSciPyFix").disabled = !state.topologyValid;
+      updateWriteBackButtonState();
     }
   }
 
@@ -998,13 +1088,14 @@
           } else if (ev.type === "done") {
             state.currentNetlist = ev.final_netlist || state.currentNetlist;
             state.lastReportMd = ev.report_markdown || "";
+            state.lastOptVerified = true;
             $("netlistInput").value = state.currentNetlist;
             appendLog("\n=== AI 工程诊断报告 ===\n" + state.lastReportMd);
             await runQuickSimulate(false);
-            await refreshBomDiff();
             if (Object.keys(state.specBounds || {}).length || $("goalInput").value.trim()) {
               await runBoundaryAndRca();
             }
+            await refreshBomDiff();
           }
         }
       }
@@ -1024,6 +1115,9 @@
         series: $("eSeriesSelect").value === "none" ? "E24" : $("eSeriesSelect").value,
         soa_result: state.soaResult || null,
         rca_result: state.rcaResult || null,
+        spec_bounds: Object.keys(state.specBounds || {}).length ? state.specBounds : null,
+        output_node: $("outNodeInput").value.trim() || "vout",
+        input_node: $("inNodeInput").value.trim() || null,
       }),
     });
     state.latestChanges = bom.changed_rows || [];
@@ -1031,9 +1125,11 @@
     tbody.innerHTML = "";
     for (const r of bom.rows || []) {
       const origDes = state.spiceToDesignator[r.designator] || r.designator;
-      const lcscTag = r.basic_library && r.lcsc_part
+      const lcscTag = r.exact_match && r.basic_library && r.lcsc_part
         ? `<span class="tag tag-green">${escHtml(r.lcsc_part)} 基础库</span>`
-        : (r.lcsc_part ? `<code>${escHtml(r.lcsc_part)}</code>` : "-");
+        : (r.exact_match && r.lcsc_part
+          ? `<span class="tag tag-amber">${escHtml(r.lcsc_part)} 扩展件</span>`
+          : `<span style="color:var(--muted);">待人工核选</span>`);
       const tr = document.createElement("tr");
       tr.innerHTML = `
         <td><b>${escHtml(origDes)}</b></td>
@@ -1044,51 +1140,109 @@
       `;
       tbody.appendChild(tr);
     }
-    $("btnWriteBack").disabled = state.latestChanges.length === 0;
+    updateWriteBackButtonState();
   }
 
-  // Write Verified Component Values Back to Active LCEDA Pro Schematic (merging original otherProperty + optional LCSC Supplier Part!)
-  async function writeBackToSchematic() {
-    if (!state.latestChanges.length) return;
-    const syncLcsc = Boolean($("chkLcscBasic") && $("chkLcscBasic").checked);
-    if (!EDA || !EDA.sch_PrimitiveComponent) {
-      const summary = state.latestChanges.map((c) => `${state.spiceToDesignator[c.designator] || c.designator}: ${c.old_value} -> ${c.new_value}${syncLcsc && c.lcsc_part ? ` [${c.lcsc_part}]` : ""}`).join("；");
-      appendLog(`[原理图回写预览] 待回写嘉立创原理图参数（保留原 otherProperty）：${summary}`);
+  // P0-3 Step 1: Open verified change preview modal before ANY schematic writeback!
+  function writeBackToSchematic() {
+    if (!state.topologyValid) {
+      appendLog("[回写拦截] 当前拓扑缺失网络，禁止回写原理图。");
+      return;
+    }
+    const boundaryOk = Boolean(
+      state.boundaryAfter &&
+      state.boundaryAfter.nominal &&
+      state.boundaryAfter.nominal.passed === true &&
+      state.boundaryVerifiedNetlist === state.currentNetlist
+    );
+    if (!state.latestChanges.length || !state.lastOptVerified || !boundaryOk) {
+      appendLog("[回写拦截] 请先完成闭环寻优并通过当前网表的边界/标称验证，确认达标后再回写。");
       switchTab("log");
       return;
     }
-    let okCount = 0;
+    const syncLcsc = Boolean($("chkLcscBasic") && $("chkLcscBasic").checked);
+    const lines = state.latestChanges.map((c) => {
+      const des = state.spiceToDesignator[c.designator] || c.designator;
+      const meta = state.componentMap[c.designator] || state.componentMap[des] || {};
+      const canWriteLcsc = Boolean(syncLcsc && c.supplier_writeback_allowed && c.basic_library && c.exact_match && c.lcsc_part);
+      const lcscStr = canWriteLcsc
+        ? ` | 同步立创基础库: ${c.lcsc_part} (${c.mpn || ""})`
+        : (syncLcsc ? " | 不写入立创编号（非精确基础库/未核验）" : "");
+      return `• ${des} [${meta.primitiveId || "sim"}]: ${c.old_value} → ${c.new_value}${lcscStr}`;
+    });
+    $("wbMetaInfo").textContent =
+      `文档：${state.capturedDocName || "当前原理图"} | 生效规格：${JSON.stringify(state.specBounds)} | 标称验证：PASS`;
+    $("wbPreviewBody").textContent = lines.join("\n");
+    const soaWarn = state.soaResult && state.soaResult.overall_status === "FAIL"
+      ? "⚠️ 注意：当前 SOA 电热应力检查存在 FAIL 越限项，建议核对后再决定是否写入！"
+      : "写入前将逐项核对当前画布图元 ID、位号与旧值，写入后自动回读校验并支持一键撤销。";
+    $("wbWarnMsg").textContent = soaWarn;
+    $("writebackModal").classList.add("open");
+  }
+
+  // P0-3 Step 2: Re-verify live schematic snapshot, write ONLY approved fields, read back, and record undo snapshot!
+  async function executeConfirmedWriteBack() {
+    $("writebackModal").classList.remove("open");
+    if (!state.latestChanges.length) return;
+    const syncLcsc = Boolean($("chkLcscBasic") && $("chkLcscBasic").checked);
+    if (!EDA || !EDA.sch_PrimitiveComponent) {
+      appendLog("[原理图回写预览(离线模式)]\n" + $("wbPreviewBody").textContent);
+      switchTab("log");
+      return;
+    }
+
+    const plan = [];
     for (const ch of state.latestChanges) {
       const origDes = state.spiceToDesignator[ch.designator] || ch.designator;
       const meta = state.componentMap[ch.designator] || state.componentMap[origDes];
       if (!meta || !meta.primitiveId || String(meta.primitiveId).startsWith("sim_")) continue;
+      let liveComp = null;
       let existingProps = (meta.otherProperty && typeof meta.otherProperty === "object") ? { ...meta.otherProperty } : {};
+      let liveName = meta.value || ch.old_value;
       try {
-        const liveComp = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
-        if (liveComp && typeof liveComp.getState_OtherProperty === "function") {
-          const liveProps = liveComp.getState_OtherProperty();
-          if (liveProps && typeof liveProps === "object") {
-            existingProps = { ...existingProps, ...liveProps };
-          }
+        liveComp = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
+        if (!liveComp) {
+          appendLog(`[回写中止] 原理图中已找不到图元 ${origDes} (${meta.primitiveId})，请重新读取原理图后再试。`);
+          switchTab("log");
+          return;
+        }
+        const liveDes = liveComp.getState_Designator ? String(liveComp.getState_Designator()) : origDes;
+        if (liveDes && liveDes !== origDes) {
+          appendLog(`[回写中止] 图元 ${meta.primitiveId} 位号已由 ${origDes} 变为 ${liveDes}，请重新读取并复算！`);
+          switchTab("log");
+          return;
+        }
+        if (typeof liveComp.getState_Name === "function") liveName = String(liveComp.getState_Name() || liveName);
+        if (typeof liveComp.getState_OtherProperty === "function") {
+          const lp = liveComp.getState_OtherProperty();
+          if (lp && typeof lp === "object") existingProps = { ...existingProps, ...lp };
         }
       } catch (_e) {}
+      plan.push({ ch, origDes, meta, liveName, existingProps });
+    }
 
+    const rollbackSnapshot = [];
+    const written = [];
+    const failed = [];
+    for (const item of plan) {
+      const { ch, origDes, meta, liveName, existingProps } = item;
       const mergedProps = { ...existingProps, Value: ch.new_value };
       if ("Resistance" in existingProps) mergedProps.Resistance = ch.new_value;
       if ("Capacitance" in existingProps) mergedProps.Capacitance = ch.new_value;
       if ("Inductance" in existingProps) mergedProps.Inductance = ch.new_value;
-      if (syncLcsc && ch.lcsc_part) {
+      // P0-1 / P0-3 STRICT RULE: only write Supplier Part when verified exact basic library match!
+      if (syncLcsc && ch.supplier_writeback_allowed && ch.basic_library && ch.exact_match && ch.lcsc_part) {
         mergedProps["Supplier Part"] = ch.lcsc_part;
         mergedProps["LCSC Part"] = ch.lcsc_part;
       }
 
+      let okOne = false;
       try {
         await EDA.sch_PrimitiveComponent.modify(meta.primitiveId, {
           name: ch.new_value,
           otherProperty: mergedProps,
         });
-        meta.otherProperty = mergedProps;
-        okCount += 1;
+        okOne = true;
       } catch (_err) {
         try {
           const comp = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
@@ -1097,14 +1251,62 @@
             if (typeof ac.setState_Name === "function") ac.setState_Name(ch.new_value);
             if (typeof ac.setState_OtherProperty === "function") ac.setState_OtherProperty(mergedProps);
             await ac.done();
-            meta.otherProperty = mergedProps;
-            okCount += 1;
+            okOne = true;
           }
         } catch (_err2) {}
       }
+
+      if (okOne) {
+        let readbackOk = true;
+        try {
+          const after = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
+          if (after && typeof after.getState_Name === "function") {
+            const cur = String(after.getState_Name() || "");
+            if (cur && cur !== ch.new_value) readbackOk = false;
+          }
+        } catch (_rbErr) {}
+        rollbackSnapshot.push({
+          primitiveId: meta.primitiveId,
+          designator: origDes,
+          prevName: liveName,
+          prevOtherProperty: { ...existingProps },
+          meta,
+        });
+        meta.otherProperty = mergedProps;
+        written.push(`${origDes}: ${ch.old_value} → ${ch.new_value}${readbackOk ? " (回读通过)" : " (回读差异，请核查)"}`);
+      } else {
+        failed.push(origDes);
+      }
     }
-    edaToast(`已成功将 ${okCount} 个闭环验证器件参数回写至嘉立创原理图（完整保留原有属性）！`);
-    appendLog(`[原理图回写成功] 已将 ${okCount} 个器件参数同步更新到嘉立创 EDA 画布。`);
+
+    state.lastWriteSnapshot = rollbackSnapshot;
+    updateWriteBackButtonState();
+    if (failed.length) {
+      appendLog(`[部分回写失败] 已写入：${written.join("；") || "无"} | 失败：${failed.join(", ")}（可点击「↩ 撤销回写」恢复）`);
+    } else {
+      edaToast(`已核验并回写 ${written.length} 个器件参数到嘉立创原理图（支持一键撤销）！`);
+      appendLog(`[原理图回写成功] ${written.join("；")}`);
+    }
+    switchTab("log");
+  }
+
+  async function undoLastWriteBack() {
+    if (!state.lastWriteSnapshot.length || !EDA || !EDA.sch_PrimitiveComponent) return;
+    let restored = 0;
+    for (const snap of state.lastWriteSnapshot) {
+      try {
+        await EDA.sch_PrimitiveComponent.modify(snap.primitiveId, {
+          name: snap.prevName,
+          otherProperty: snap.prevOtherProperty,
+        });
+        snap.meta.otherProperty = snap.prevOtherProperty;
+        restored += 1;
+      } catch (_e) {}
+    }
+    state.lastWriteSnapshot = [];
+    updateWriteBackButtonState();
+    edaToast(`已撤销并恢复 ${restored} 个器件至写入前状态！`);
+    appendLog(`[撤销回写] 已恢复 ${restored} 个器件的原值与原属性。`);
   }
 
   async function runSoaCheck() {
@@ -1380,19 +1582,31 @@
   $("btnCaptureEda").addEventListener("click", () => captureCurrentSchematic(false));
   $("btnCaptureSlice").addEventListener("click", () => captureCurrentSchematic(true));
   $("caseSelect").addEventListener("change", (e) => loadCaseById(e.target.value));
-  // CRITICAL FIX: Editing one-sentence goal or SPICE netlist immediately invalidates stale cached plans!
+  // CRITICAL FIX: Editing one-sentence goal or SPICE netlist immediately invalidates stale cached plans & writeback gate!
   $("goalInput").addEventListener("input", () => {
     state.specBounds = {};
     state.objectives = {};
+    state.boundaryAfter = null;
+    state.boundaryVerifiedNetlist = "";
+    state.lastOptVerified = false;
+    updateWriteBackButtonState();
   });
   $("netlistInput").addEventListener("input", () => {
     state.tunableParams = [];
+    state.boundaryAfter = null;
+    state.boundaryVerifiedNetlist = "";
+    state.lastOptVerified = false;
+    updateWriteBackButtonState();
   });
   $("btnQuickSim").addEventListener("click", () => runQuickSimulate(false));
   $("btnFullAnalyze").addEventListener("click", runBoundaryAndRca);
   $("btnSciPyFix").addEventListener("click", runSciPyFix);
   $("btnAiFix").addEventListener("click", runAiFix);
   $("btnWriteBack").addEventListener("click", writeBackToSchematic);
+  $("btnUndoWriteBack").addEventListener("click", undoLastWriteBack);
+  $("btnCloseWriteback").addEventListener("click", () => $("writebackModal").classList.remove("open"));
+  $("btnCancelWriteback").addEventListener("click", () => $("writebackModal").classList.remove("open"));
+  $("btnConfirmWriteback").addEventListener("click", executeConfirmedWriteBack);
   $("btnExportZip").addEventListener("click", exportReproducibleZip);
   $("btnRunSoa").addEventListener("click", runSoaCheck);
   $("btnHighlightSoa").addEventListener("click", () => {
