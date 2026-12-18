@@ -14,6 +14,7 @@ from spicepilot.spice.model_library import MODEL_LIBRARY, match_model_name, reso
 from spicepilot.spice.parser import format_eng_value, parse_eng_value, parse_netlist
 
 GROUND_NET_ALIASES = {"0", "GND", "AGND", "DGND", "PGND", "VSS", "VSS_GND", "EARTH", "COM"}
+EXPLICIT_NC_ALIASES = {"NC", "N/C", "NO_CONNECT", "NOCONNECT", "DNC"}
 POWER_RAIL_PATTERNS: list[tuple[re.Pattern[str], float]] = [
     (re.compile(r"^\+?24V(?:_.*)?$", re.IGNORECASE), 24.0),
     (re.compile(r"^\+?15V(?:_.*)?$", re.IGNORECASE), 15.0),
@@ -1219,6 +1220,8 @@ def topology_to_spice(
         return {"ok": False, "error": "原理图拓扑中未检测到任何器件（components 为空）。"}
 
     notes: list[str] = []
+    missing_pin_connections: list[dict[str, str]] = []
+    topology_errors: list[str] = []
     component_map: dict[str, dict[str, Any]] = {}
     spice_to_designator: dict[str, str] = {}
     net_map: dict[str, list[str]] = {}
@@ -1268,13 +1271,29 @@ def topology_to_spice(
         pin_by_role: dict[str, str] = {}
         opamp_units: dict[str, dict[str, str]] = {}
 
-        for p in pins:
+        for p_idx, p in enumerate(pins, start=1):
             pnum = str(p.get("pinNumber") or p.get("number") or "").strip()
             pname = str(p.get("pinName") or p.get("name") or pnum).strip().upper()
             raw_net = str(p.get("net") or "").strip()
-            snet = _sanitize_node(raw_net)
+            if not raw_net:
+                # P0-5: Distinguish missing/empty net from explicit NC; never merge missing pins onto shared 'NC'
+                snet = f"__missing_{_sanitize_node(des)}_p{p_idx}"
+                missing_pin_connections.append(
+                    {
+                        "designator": des,
+                        "primitiveId": prim_id,
+                        "pinNumber": pnum or str(p_idx),
+                        "pinName": pname or pnum or str(p_idx),
+                        "reason": "empty_net",
+                    }
+                )
+            elif raw_net.upper() in EXPLICIT_NC_ALIASES:
+                snet = "NC"
+            else:
+                snet = _sanitize_node(raw_net)
             pin_nets.append(snet)
-            if snet not in ("0", "NC"):
+            is_unconnected = snet == "NC" or snet.startswith("__missing_")
+            if snet != "0" and not is_unconnected:
                 all_nets.add(snet)
                 net_map.setdefault(snet, [])
                 if des not in net_map[snet]:
@@ -1286,21 +1305,21 @@ def topology_to_spice(
 
             # Supply rail pins checked FIRST so V+/V-/VCC/VDD/VEE/VSS never collide with signal pins
             if pname in _OPAMP_VPOS_NAMES:
-                if snet != "NC":
+                if not is_unconnected:
                     pin_by_role["vpos"] = snet
             elif pname in _OPAMP_VNEG_NAMES:
-                if snet != "NC":
+                if not is_unconnected:
                     pin_by_role["vneg"] = snet
                 if pname == "VSS":
-                    pin_by_role["gnd"] = snet if snet != "NC" else "0"
+                    pin_by_role["gnd"] = snet if not is_unconnected else "0"
             elif pname in ("GND", "0"):
                 pin_by_role["gnd"] = "0"
             elif pname in ("IN", "VIN", "INPUT"):
-                if snet != "NC":
+                if not is_unconnected:
                     pin_by_role["in"] = snet
             else:
                 op_role, unit_key = _classify_opamp_signal_pin(pname)
-                if op_role and snet != "NC":
+                if op_role and not is_unconnected:
                     opamp_units.setdefault(unit_key, {})[op_role] = snet
                     if op_role not in pin_by_role:
                         pin_by_role[op_role] = snet
@@ -1352,15 +1371,23 @@ def topology_to_spice(
             "manufacturerPart": mpn,
             "lcscPart": str(comp.get("lcscPart") or (comp.get("otherProperty") or {}).get("Supplier Part") or ""),
             "otherProperty": comp.get("otherProperty") or {},
-            "nets": [n for n in pin_nets if n != "NC"],
+            "nets": [n for n in pin_nets if n != "NC" and not n.startswith("__missing_")],
             "pins": pins,
         }
         component_map[des] = comp_entry
 
+        def _emit_pin(n: str, idx_p: int) -> str:
+            if n.startswith("__missing_"):
+                return f"unconn_{_sanitize_node(des)}_p{idx_p}"
+            return n
+
         if kind in ("R", "C", "L"):
             if len(pin_nets) < 2:
+                topology_errors.append(f"无源器件 `{des}` ({prim_id}) 引脚不足 2 个，无法构成完整支路")
                 notes.append(f"跳过引脚不足 2 个的无源器件 {des}")
                 continue
+            if any(pn.startswith("__missing_") or pn == "NC" for pn in pin_nets[:2]):
+                topology_errors.append(f"无源器件 `{des}` ({prim_id}) 存在缺失/悬空网络引脚，已阻断自动优化与回写")
             ref_name = des
             if des.upper().startswith("FB"):
                 # Ferrite bead modeled as small inductor (e.g. 1uH) if impedance specified in Ohm
@@ -1370,8 +1397,9 @@ def topology_to_spice(
             else:
                 val = clean_eda_value(raw_val, kind=kind)
             _register_spice_ref(comp_entry, des, ref_name)
-            spice_body.append(f"{ref_name} {pin_nets[0]} {pin_nets[1]} {val}")
-            _bump_degree(pin_nets[:2])
+            p0, p1 = _emit_pin(pin_nets[0], 1), _emit_pin(pin_nets[1], 2)
+            spice_body.append(f"{ref_name} {p0} {p1} {val}")
+            _bump_degree([p0, p1])
 
         elif kind in ("V", "I"):
             if len(pin_nets) < 2:
@@ -1613,8 +1641,23 @@ def topology_to_spice(
         input_node=detected_in,
     )
 
+    if missing_pin_connections:
+        sample = ", ".join(f"{m['designator']}.{m['pinName']}(pin {m['pinNumber']})" for m in missing_pin_connections[:6])
+        msg = f"检测到 {len(missing_pin_connections)} 个引脚缺失网络名（{sample}），可能存在采集遗漏或未连线，已停止自动优化与原理图回写。"
+        if msg not in topology_errors:
+            topology_errors.append(msg)
+        notes.append(msg)
+
+    topology_valid = len(missing_pin_connections) == 0 and len(topology_errors) == 0
+    overall_ok = bool(model_res["ok"]) and topology_valid
+
     return {
-        "ok": bool(model_res["ok"]),
+        "ok": overall_ok,
+        "topology_valid": topology_valid,
+        "can_auto_optimize": overall_ok,
+        "can_writeback": overall_ok,
+        "missing_pin_connections": missing_pin_connections,
+        "topology_errors": topology_errors,
         "document_name": doc_name,
         "spice_netlist": model_res["completed_netlist"],
         "detected_analysis": analysis_mode,
@@ -1643,88 +1686,193 @@ def _parse_freq_hz(num_str: str, unit: str) -> float:
     return val
 
 
+def _detect_comparator(op_str: str) -> str:
+    """Classify comparator phrase into 'min', 'max', or 'target'."""
+    s = (op_str or "").strip().lower()
+    if any(k in s for k in ("不低于", "至少", "大于", "以上", ">=", "≥", ">")):
+        return "min"
+    if any(k in s for k in ("不高于", "不超过", "小于", "以下", "低于", "压低至", "降至", "<=", "≤", "<")):
+        return "max"
+    return "target"
+
+
 def infer_goal_plan(
     netlist: str,
     goal: str,
     output_node: str = "out",
     input_node: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministically infer spec_bounds, tunable_params, and objectives from a 1-sentence goal + netlist."""
+    """Deterministically infer spec_bounds, tunable_params, and objectives from a 1-sentence goal + netlist.
+
+    P0-2 unified parser guarantees:
+    - Respects explicit ±% / ±dB / ±V tolerances (e.g. '截止频率 1 kHz ±5%', '增益 20 dB ±0.1 dB').
+    - Respects one-sided bounds (e.g. '带宽不低于 100 kHz' -> {'min': 100000.0} only).
+    - Extracts bare output voltage alongside ripple (e.g. '输出 3.3 V，纹波 ≤20 mV').
+    - Reports explicit_metrics, default_assumptions, and unrecognized_clauses transparently.
+    """
     text = goal or ""
     spec_bounds: dict[str, dict[str, float]] = {}
     objectives: dict[str, dict[str, float]] = {}
+    explicit_metrics: list[str] = []
+    default_assumptions: list[str] = []
     notes: list[str] = []
+    matched_spans: list[tuple[int, int]] = []
 
-    # 1. Parse cutoff / bandwidth target (e.g. "截止频率 1 kHz", "f_3db 10kHz", "带宽 500kHz")
+    # 1. Parse cutoff / bandwidth target or one-sided bound (with optional explicit ±X% tolerance!)
     m_fc = re.search(
-        r"(?:截止频率|f_?-?3db|带宽|fc)[^\d]{0,16}(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)",
+        r"(?:截止频率|f_?-?3db|带宽|fc)([^\d]{0,18})(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)"
+        r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*%)?",
         text,
         re.IGNORECASE,
     )
     if m_fc:
-        fc = _parse_freq_hz(m_fc.group(1), m_fc.group(2))
-        spec_bounds["f_3db_hz"] = {"min": round(fc * 0.92, 2), "max": round(fc * 1.08, 2)}
-        objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
-        notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz (±8% 规格窗口)")
+        matched_spans.append(m_fc.span())
+        op_kind = _detect_comparator(m_fc.group(1))
+        fc = _parse_freq_hz(m_fc.group(2), m_fc.group(3))
+        tol_pct_s = m_fc.group(4)
+        explicit_metrics.append("f_3db_hz")
+        if op_kind == "min":
+            spec_bounds["f_3db_hz"] = {"min": round(fc, 2)}
+            objectives["f_3db_hz"] = {"min": round(fc, 2), "weight": 2.5}
+            notes.append(f"推导单边带宽/截止频率下限 f_-3dB >= {fc:g} Hz")
+        elif op_kind == "max":
+            spec_bounds["f_3db_hz"] = {"max": round(fc, 2)}
+            objectives["f_3db_hz"] = {"max": round(fc, 2), "weight": 2.5}
+            notes.append(f"推导单边截止频率上限 f_-3dB <= {fc:g} Hz")
+        else:
+            tol_frac = (float(tol_pct_s) / 100.0) if tol_pct_s else 0.08
+            if not tol_pct_s:
+                default_assumptions.append(f"截止频率未注明容差，默认按 ±8%（{round(fc*0.92,2)}~{round(fc*1.08,2)} Hz）验收")
+            spec_bounds["f_3db_hz"] = {"min": round(fc * (1.0 - tol_frac), 2), "max": round(fc * (1.0 + tol_frac), 2)}
+            objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
+            notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz (±{tol_frac*100:g}% 规格窗口)")
 
     # 2. Parse peaking / Butterworth flatness BEFORE standalone signed dB fallback
-    m_pk = re.search(r"(?:谐振峰|peaking)[^\d]{0,10}(\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
+    m_pk = re.search(r"(?:谐振峰|peaking)([^\d]{0,12})(\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
     if m_pk:
-        pk = float(m_pk.group(1))
+        matched_spans.append(m_pk.span())
+        pk = float(m_pk.group(2))
+        explicit_metrics.append("peaking_db")
         spec_bounds["peaking_db"] = {"max": pk}
         objectives["peaking_db"] = {"max": pk, "weight": 2.0}
         notes.append(f"推导通带谐振峰上限 <= {pk} dB")
     elif "巴特沃斯" in text or "butterworth" in text.lower():
+        explicit_metrics.append("peaking_db")
         spec_bounds["peaking_db"] = {"max": 0.4}
         objectives["peaking_db"] = {"max": 0.3, "weight": 2.0}
+        default_assumptions.append("检测到巴特沃斯需求，默认按谐振峰 <= 0.4 dB 验收")
         notes.append("检测到巴特沃斯需求：谐振峰 <= 0.4 dB")
 
-    # 3. Parse signed gain target in dB (e.g. "增益 20 dB", "增益 -6 dB", "-3.5 dB")
-    m_db = re.search(r"(?:增益|gain|衰减)[^\d+-]{0,12}([+-]?\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
-    if not m_db:
-        # Support bare signed dB values like "-3.5 dB" or "+6 dB" (excluding f_-3dB / peaking matches)
-        for cand in re.finditer(r"(?<![A-Za-z0-9_])([+-]\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE):
+    # 3. Parse signed gain target / one-sided bound in dB (with optional explicit ±X dB tolerance!)
+    m_db = re.search(
+        r"(?:直流增益|增益|gain|衰减)([^\d+-]{0,14})([+-]?\d+(?:\.\d+)?)\s*dB"
+        r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*dB)?",
+        text,
+        re.IGNORECASE,
+    )
+    op_db_str = ""
+    tol_db_s: str | None = None
+    if m_db:
+        matched_spans.append(m_db.span())
+        op_db_str = m_db.group(1)
+        g_db_val = float(m_db.group(2))
+        tol_db_s = m_db.group(3)
+    else:
+        g_db_val = None  # type: ignore[assignment]
+        for cand in re.finditer(
+            r"(?<![A-Za-z0-9_])([+-]\d+(?:\.\d+)?)\s*dB(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*dB)?",
+            text,
+            re.IGNORECASE,
+        ):
             if m_pk and m_pk.start() <= cand.start() <= m_pk.end():
                 continue
             prefix_ctx = text[max(0, cand.start() - 8) : cand.start()].lower()
             suffix_ctx = text[cand.end() : cand.end() + 8].lower()
             if "f" in prefix_ctx[-2:] or "截止" in prefix_ctx or "截止" in suffix_ctx:
                 continue
-            m_db = cand
+            matched_spans.append(cand.span())
+            g_db_val = float(cand.group(1))
+            tol_db_s = cand.group(2)
             break
-    if m_db:
-        g_db = float(m_db.group(1))
-        spec_bounds["dc_gain_db"] = {"min": round(g_db - 0.6, 2), "max": round(g_db + 0.6, 2)}
-        objectives["dc_gain_db"] = {"target": g_db, "weight": 3.0}
-        notes.append(f"推导目标直流增益 = {g_db:g} dB (±0.6 dB)")
 
-    # 4. Parse output ripple target (e.g. "纹波 < 30 mV", "纹波降至 25mV")
+    if g_db_val is not None:
+        explicit_metrics.append("dc_gain_db")
+        op_kind_g = _detect_comparator(op_db_str)
+        if op_kind_g == "min" and not tol_db_s:
+            spec_bounds["dc_gain_db"] = {"min": round(g_db_val, 3)}
+            objectives["dc_gain_db"] = {"min": round(g_db_val, 3), "weight": 3.0}
+            notes.append(f"推导单边增益下限 >= {g_db_val:g} dB")
+        elif op_kind_g == "max" and not tol_db_s:
+            spec_bounds["dc_gain_db"] = {"max": round(g_db_val, 3)}
+            objectives["dc_gain_db"] = {"max": round(g_db_val, 3), "weight": 3.0}
+            notes.append(f"推导单边增益上限 <= {g_db_val:g} dB")
+        else:
+            tol_db = float(tol_db_s) if tol_db_s else 0.6
+            if not tol_db_s:
+                default_assumptions.append(f"增益未注明容差，默认按 ±0.6 dB（{round(g_db_val-0.6,2)}~{round(g_db_val+0.6,2)} dB）验收")
+            spec_bounds["dc_gain_db"] = {"min": round(g_db_val - tol_db, 3), "max": round(g_db_val + tol_db, 3)}
+            objectives["dc_gain_db"] = {"target": g_db_val, "weight": 3.0}
+            notes.append(f"推导目标直流增益 = {g_db_val:g} dB (±{tol_db:g} dB)")
+
+    # 4. Parse output ripple target (e.g. "纹波 < 30 mV", "纹波 ≤20 mV")
     m_rip = re.search(r"(?:纹波|ripple)[^\d]{0,14}(\d+(?:\.\d+)?)\s*(mV|V)", text, re.IGNORECASE)
     if m_rip:
+        matched_spans.append(m_rip.span())
         rip_mv = float(m_rip.group(1)) * (1000.0 if m_rip.group(2).lower() == "v" else 1.0)
+        explicit_metrics.append("ripple_mv")
         spec_bounds["ripple_mv"] = {"max": rip_mv}
         objectives["ripple_mv"] = {"max": round(rip_mv * 0.85, 2), "weight": 3.0}
         notes.append(f"推导输出纹波上限 <= {rip_mv:g} mV")
 
-    # 5. Parse steady output voltage (e.g. "稳态电压 5V", "输出 3.3V", "12V转5V")
+    # 5. Parse steady output voltage (e.g. "稳态电压 5V", "输出 3.3 V", "12V转5V", optional ±% / ±V)
     m_vout = re.search(
-        r"(?:稳态(?:输出)?电压|输出电压|转)[^\d]{0,10}(\d+(?:\.\d+)?)\s*V",
+        r"(?:稳态(?:输出)?电压|输出电压|输出|转)([^\d]{0,10})(\d+(?:\.\d+)?)\s*V(?![a-zA-Z])"
+        r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*(%|mV|V))?",
         text,
         re.IGNORECASE,
     )
     if m_vout:
-        v_tgt = float(m_vout.group(1))
-        spec_bounds["v_steady_mean_v"] = {"min": round(v_tgt * 0.95, 3), "max": round(v_tgt * 1.05, 3)}
+        matched_spans.append(m_vout.span())
+        v_tgt = float(m_vout.group(2))
+        tol_v_num = m_vout.group(3)
+        tol_v_unit = (m_vout.group(4) or "").lower()
+        explicit_metrics.append("v_steady_mean_v")
+        if tol_v_num:
+            if tol_v_unit == "%":
+                dv = v_tgt * (float(tol_v_num) / 100.0)
+            elif tol_v_unit == "mv":
+                dv = float(tol_v_num) / 1000.0
+            else:
+                dv = float(tol_v_num)
+        else:
+            dv = v_tgt * 0.05
+            default_assumptions.append(f"输出电压未注明容差，默认按 ±5%（{round(v_tgt-dv,3)}~{round(v_tgt+dv,3)} V）验收")
+        spec_bounds["v_steady_mean_v"] = {"min": round(v_tgt - dv, 3), "max": round(v_tgt + dv, 3)}
         objectives["v_steady_mean_v"] = {"target": v_tgt, "weight": 1.5}
-        notes.append(f"推导稳态电压目标 = {v_tgt:g} V (±5%)")
+        notes.append(f"推导稳态电压目标 = {v_tgt:g} V (±{round(dv, 3):g} V)")
 
     # 6. Parse overshoot limit (e.g. "过冲 < 10%")
     m_ov = re.search(r"(?:过冲|overshoot)[^\d]{0,10}(\d+(?:\.\d+)?)\s*%", text, re.IGNORECASE)
     if m_ov:
+        matched_spans.append(m_ov.span())
         ov = float(m_ov.group(1))
+        explicit_metrics.append("overshoot_pct")
         spec_bounds["overshoot_pct"] = {"max": ov}
         objectives["overshoot_pct"] = {"max": ov, "weight": 2.0}
         notes.append(f"推导过冲上限 <= {ov:g}%")
+
+    # Detect clauses with numbers/units that were NOT matched by any rule (transparency for user!)
+    unrecognized_clauses: list[str] = []
+    pos = 0
+    for clause in re.split(r"[，,。；;\n]+", text):
+        c_strip = clause.strip()
+        idx = text.find(c_strip, pos)
+        if idx >= 0:
+            c_end = idx + len(c_strip)
+            pos = c_end
+            covered = any(not (c_end <= s0 or idx >= s1) for s0, s1 in matched_spans)
+            if not covered and re.search(r"\d+\s*(?:Hz|kHz|MHz|dB|mV|V|mA|A|%|Ω|ohm|°C)", c_strip, re.IGNORECASE):
+                unrecognized_clauses.append(c_strip)
 
     # 7. Auto-select tunable passive R/C/L components from netlist (excluding parasitic/load parts by default)
     summary = parse_netlist(netlist)
@@ -1753,10 +1901,12 @@ def infer_goal_plan(
         if is_tran:
             objectives["ripple_mv"] = {"max": 30.0, "weight": 2.0}
             spec_bounds["ripple_mv"] = {"max": 30.0}
+            default_assumptions.append("未检测到显式数值指标，默认按瞬态纹波 <= 30 mV 推导优化目标")
             notes.append("未检测到显式数值指标，默认按瞬态纹波 <= 30 mV 推导优化目标")
         else:
             objectives["f_3db_hz"] = {"target": 1000.0, "weight": 2.0}
             spec_bounds["f_3db_hz"] = {"min": 920.0, "max": 1080.0}
+            default_assumptions.append("未检测到显式数值指标，默认按 -3dB 截止频率 1 kHz (±8%) 推导优化目标")
             notes.append("未检测到显式数值指标，默认按 -3dB 截止频率 1 kHz 推导优化目标")
 
     return {
@@ -1765,5 +1915,63 @@ def infer_goal_plan(
         "spec_bounds": spec_bounds,
         "tunable_params": tunable_params,
         "objectives": objectives,
+        "explicit_metrics": list(dict.fromkeys(explicit_metrics)),
+        "default_assumptions": default_assumptions,
+        "unrecognized_clauses": unrecognized_clauses,
         "notes": notes,
+    }
+
+
+def resolve_effective_spec(
+    goal: str,
+    netlist: str,
+    output_node: str = "out",
+    input_node: str | None = None,
+    preset_spec_bounds: dict[str, dict[str, float]] | None = None,
+    preset_objectives: dict[str, dict[str, float]] | None = None,
+    preset_tunable_params: list[dict[str, Any]] | None = None,
+    explicit_goal_override: bool = False,
+) -> dict[str, Any]:
+    """Single source of truth for effective acceptance spec_bounds & optimization objectives across CLI, API, Panel, and Export.
+
+    When `explicit_goal_override=True` (user supplied a custom `--goal` or edited the goal input),
+    every explicit constraint parsed from `goal` OVERRIDES conflicting keys in `preset_spec_bounds`
+    and `preset_objectives`, while independent non-conflicting preset constraints are preserved.
+    """
+    inferred = infer_goal_plan(netlist, goal, output_node=output_node, input_node=input_node)
+    explicit_keys = set(inferred.get("explicit_metrics") or [])
+
+    eff_bounds: dict[str, dict[str, float]] = {
+        k: dict(v) for k, v in (preset_spec_bounds or {}).items()
+    }
+    eff_objs: dict[str, dict[str, float]] = {
+        k: dict(v) for k, v in (preset_objectives or {}).items()
+    }
+
+    if explicit_goal_override and explicit_keys:
+        for mk in explicit_keys:
+            if mk in inferred["spec_bounds"]:
+                eff_bounds[mk] = dict(inferred["spec_bounds"][mk])
+            if mk in inferred["objectives"]:
+                eff_objs[mk] = dict(inferred["objectives"][mk])
+    else:
+        if not eff_bounds:
+            eff_bounds = {k: dict(v) for k, v in inferred["spec_bounds"].items()}
+        if not eff_objs:
+            eff_objs = {k: dict(v) for k, v in inferred["objectives"].items()}
+
+    eff_tunable = list(preset_tunable_params) if preset_tunable_params else list(inferred["tunable_params"])
+
+    return {
+        "goal": goal,
+        "output_node": output_node,
+        "input_node": input_node,
+        "spec_bounds": eff_bounds,
+        "objectives": eff_objs,
+        "tunable_params": eff_tunable,
+        "explicit_goal_override": bool(explicit_goal_override and explicit_keys),
+        "explicit_metrics": sorted(explicit_keys),
+        "default_assumptions": inferred.get("default_assumptions") or [],
+        "unrecognized_clauses": inferred.get("unrecognized_clauses") or [],
+        "notes": inferred.get("notes") or [],
     }

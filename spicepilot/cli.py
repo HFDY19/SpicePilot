@@ -1169,7 +1169,7 @@ def lceda(
         localize_root_cause,
         search_failure_boundaries,
     )
-    from spicepilot.spice.lceda_topology import load_lceda_file, topology_to_spice
+    from spicepilot.spice.lceda_topology import load_lceda_file, resolve_effective_spec, topology_to_spice
 
     cfg = load_config()
     p = Path(case_or_file)
@@ -1183,15 +1183,38 @@ def lceda(
     topo = load_lceda_file(p)
     active_goal = goal or topo.get("default_goal", "验证电路指标并搜索极限边界")
     conv = topology_to_spice(topo, goal=active_goal)
+    if not conv.get("topology_valid", True):
+        console.print(f"[bold red]原理图存在缺失引脚网络，已停止自动优化:[/bold red] {conv.get('topology_errors')}")
+        raise typer.Exit(code=1)
     if not conv.get("ok"):
         console.print(f"[bold red]Topology conversion failed:[/bold red] {conv}")
         raise typer.Exit(code=1)
 
+    init_net = conv["spice_netlist"]
+    out_node = conv["output_node"]
+    in_node = conv["input_node"]
+
+    # P0-2: Unified effective spec resolution — explicit `--goal` OVERRIDES conflicting case preset specs!
+    explicit_override = bool(goal and goal.strip())
+    eff_spec = resolve_effective_spec(
+        goal=active_goal,
+        netlist=init_net,
+        output_node=out_node,
+        input_node=in_node,
+        preset_spec_bounds=topo.get("spec_bounds"),
+        preset_objectives=topo.get("objectives"),
+        preset_tunable_params=topo.get("tunable_params"),
+        explicit_goal_override=explicit_override,
+    )
+    spec_bounds = eff_spec["spec_bounds"]
+
     console.print(
         Panel(
             f"[bold]文档:[/bold] {conv['document_name']}\n"
-            f"[bold]目标:[/bold] {active_goal}\n"
-            f"[bold]工况:[/bold] {conv['detected_analysis'].upper()} | 输出节点: `{conv['output_node']}` | 输入节点: `{conv['input_node']}`\n"
+            f"[bold]目标:[/bold] {active_goal}"
+            + (" [yellow](显式覆盖预设规格)[/yellow]" if eff_spec["explicit_goal_override"] else "")
+            + f"\n[bold]生效验收规格:[/bold] {json.dumps(spec_bounds, ensure_ascii=False)}\n"
+            f"[bold]工况:[/bold] {conv['detected_analysis'].upper()} | 输出节点: `{out_node}` | 输入节点: `{in_node}`\n"
             f"[bold]自动补全模型:[/bold] "
             + (
                 ", ".join(
@@ -1204,13 +1227,6 @@ def lceda(
             border_style="cyan",
         )
     )
-
-    init_net = conv["spice_netlist"]
-    inferred = conv.get("inferred_plan") or {}
-    # Fall back to inferred_plan when running on raw LCEDA JSON/.epro without preset metadata
-    spec_bounds = topo.get("spec_bounds") or inferred.get("spec_bounds") or {}
-    out_node = conv["output_node"]
-    in_node = conv["input_node"]
 
     # Step 2: Baseline boundary search + RCA
     console.print("[cyan]② 正在执行基线极限温度/负载/容差边界搜索与根因定位...[/cyan]")
@@ -1243,8 +1259,8 @@ def lceda(
         report_md = ag_res.report_markdown
     else:
         console.print(f"[green]③ 启动 SciPy + ngspice 物理闭环自动寻优 ({e_series})...[/green]")
-        t_params = topo.get("tunable_params") or inferred.get("tunable_params") or []
-        objs = topo.get("objectives") or inferred.get("objectives") or {}
+        t_params = eff_spec["tunable_params"]
+        objs = eff_spec["objectives"]
         if t_params and objs:
             opt = optimize_circuit_parameters(
                 netlist=init_net,
@@ -1254,15 +1270,21 @@ def lceda(
                 input_node=in_node,
                 snap_e_series=e_series,
                 prefer_lcsc_basic=True,
+                spec_bounds=spec_bounds,
                 max_evals=28,
                 dll_override=cfg.ngspice_dll_path,
                 bin_override=cfg.ngspice_bin_path,
             )
-            if opt.get("ok"):
+            if opt.get("ok") and opt.get("params_valid"):
                 final_net = opt["final_netlist"]
+                status_tag = "标称达标" if opt.get("nominal_passed") else f"参数合法但指标未达标 ({opt.get('infeasible_reason')})"
                 console.print(
-                    f"  [green]寻优收敛:[/green] evals={opt['evaluations']} | "
+                    f"  [green]寻优完成 ({status_tag}):[/green] evals={opt['evaluations']} | "
                     f"loss {opt['baseline_loss']} -> {opt['final_loss']} | changes={opt['changes']}"
+                )
+            else:
+                console.print(
+                    f"  [bold red]寻优未应用（约束不可行）:[/bold red] {opt.get('infeasible_reason') or opt.get('error')}"
                 )
 
     # Step 4: Post-fix boundary re-verification + RCA

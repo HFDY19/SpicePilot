@@ -380,6 +380,7 @@ def optimize_circuit_parameters(
     prefer_c0g: bool = False,
     min_cap_voltage_v: float = 0.0,
     min_res_power_w: float = 0.0,
+    spec_bounds: dict[str, dict[str, float]] | None = None,
     dll_override: str = "",
     bin_override: str = "",
 ) -> dict[str, Any]:
@@ -488,40 +489,128 @@ def optimize_circuit_parameters(
         options={"maxfev": max(8, min(int(max_evals), 80)), "xatol": 0.015, "fatol": 0.01},
     )
 
-    # Apply best updates; if E-series snapping is enabled, run discrete neighborhood combinatorial search!
+    # Apply best updates; if E-series snapping is enabled, run STRICT in-bounds discrete neighborhood search (P0-4)!
     snap_arg = None if snap_e_series in ("", "none", None) else snap_e_series
     discrete_evals = 0
 
     def _e_neighbors(val_num: float, series_name: str, lo: float, hi: float, radius: int = 1) -> list[str]:
         table = {"E12": E12_SERIES, "E24": E24_SERIES, "E96": E96_SERIES}.get(series_name.upper(), E24_SERIES)
-        exp = math.floor(math.log10(max(val_num, 1e-18)))
+        exp_lo = math.floor(math.log10(max(lo, 1e-18))) - 1
+        exp_hi = math.floor(math.log10(max(hi, 1e-18))) + 1
         ladder: list[float] = []
-        for dec in (exp - 1, exp, exp + 1):
+        for dec in range(exp_lo, exp_hi + 1):
             sc = 10.0**dec
             for m_val in table:
-                ladder.append(m_val * sc)
+                v = m_val * sc
+                # STRICT P0-4 BOUND CHECK: never allow out-of-bounds standard values!
+                if lo * (1.0 - 1e-9) <= v <= hi * (1.0 + 1e-9):
+                    ladder.append(v)
         ladder.sort()
+        if not ladder:
+            return []
         idx_best = min(range(len(ladder)), key=lambda i: abs(math.log(ladder[i] / max(val_num, 1e-18))))
         cands: list[str] = []
         for offset in range(-radius, radius + 1):
             j = idx_best + offset
             if 0 <= j < len(ladder):
-                v = ladder[j]
-                if lo * 0.9 <= v <= hi * 1.1:
-                    s_val = format_eng_value(v, sig_figs=3)
-                    if s_val not in cands:
-                        cands.append(s_val)
-        return cands or [format_eng_value(ladder[idx_best], sig_figs=3)]
+                s_val = format_eng_value(ladder[j], sig_figs=3)
+                if s_val not in cands:
+                    cands.append(s_val)
+        return cands
+
+    def _check_spec_pass(primary: dict[str, Any]) -> tuple[bool, list[str]]:
+        bounds_to_use: dict[str, dict[str, float]] = {}
+        if spec_bounds:
+            bounds_to_use = spec_bounds
+        else:
+            for mk, rule in objectives.items():
+                b: dict[str, float] = {}
+                if "min" in rule and rule["min"] is not None:
+                    b["min"] = float(rule["min"])
+                if "max" in rule and rule["max"] is not None:
+                    b["max"] = float(rule["max"])
+                if "target" in rule and rule["target"] is not None and not b:
+                    tgt = float(rule["target"])
+                    if "db" in mk.lower():
+                        b = {"min": tgt - 0.6, "max": tgt + 0.6}
+                    else:
+                        b = {"min": tgt * 0.92, "max": tgt * 1.08}
+                if b:
+                    bounds_to_use[mk] = b
+        fails: list[str] = []
+        for mk, bnd in bounds_to_use.items():
+            mv = primary.get(mk)
+            if not isinstance(mv, (int, float)):
+                fails.append(f"{mk} missing")
+                continue
+            if "min" in bnd and bnd["min"] is not None and mv < float(bnd["min"]):
+                fails.append(f"{mk}={mv} < min {bnd['min']}")
+            if "max" in bnd and bnd["max"] is not None and mv > float(bnd["max"]):
+                fails.append(f"{mk}={mv} > max {bnd['max']}")
+        return (len(fails) == 0), fails
+
+    def _check_params_valid(upd: dict[str, str]) -> tuple[bool, list[str]]:
+        v_errors: list[str] = []
+        for sp in specs:
+            raw_s = upd.get(sp["name"])
+            if not raw_s:
+                continue
+            try:
+                vn = parse_eng_value(raw_s)
+                if vn < sp["min"] * (1.0 - 1e-6) or vn > sp["max"] * (1.0 + 1e-6):
+                    v_errors.append(
+                        f"{sp['name']}={raw_s} 超出允许范围 [{format_eng_value(sp['min'],3)}, {format_eng_value(sp['max'],3)}]"
+                    )
+            except ValueError:
+                v_errors.append(f"{sp['name']}={raw_s} 数值非法")
+        return (len(v_errors) == 0), v_errors
 
     chosen_updates = dict(best_state["updates"])
+    infeasible_reasons: list[str] = []
     if snap_arg:
         neighbor_lists: list[tuple[str, list[str]]] = []
         for sp in specs:
             try:
                 opt_v = parse_eng_value(best_state["updates"][sp["name"]])
-                neighbor_lists.append((sp["name"], _e_neighbors(opt_v, snap_arg, sp["min"], sp["max"], radius=1)))
+                cands = _e_neighbors(opt_v, snap_arg, sp["min"], sp["max"], radius=1)
+                if not cands:
+                    infeasible_reasons.append(
+                        f"参数 {sp['name']} 在允许范围 [{format_eng_value(sp['min'],3)}, {format_eng_value(sp['max'],3)}] 内无可用 {snap_arg} 标准值"
+                    )
+                neighbor_lists.append((sp["name"], cands))
             except ValueError:
-                neighbor_lists.append((sp["name"], [best_state["updates"][sp["name"]]]))
+                infeasible_reasons.append(f"参数 {sp['name']} 最优值解析失败")
+                neighbor_lists.append((sp["name"], []))
+
+        if infeasible_reasons:
+            return {
+                "ok": False,
+                "simulation_ok": True,
+                "params_valid": False,
+                "feasible": False,
+                "nominal_passed": False,
+                "all_specs_passed": False,
+                "can_auto_apply": False,
+                "infeasible_reason": "；".join(infeasible_reasons),
+                "spec_failures": infeasible_reasons,
+                "evaluations": len(history),
+                "continuous_evaluations": len(history),
+                "discrete_neighborhood_evaluations": 0,
+                "snap_e_series": snap_arg,
+                "prefer_lcsc_basic": prefer_lcsc_basic,
+                "lcsc_recommendations": [],
+                "estimated_extended_fee_saved_cny": 0.0,
+                "baseline_loss": round(_compute_loss(base_metrics.get("primary", {})), 5),
+                "final_loss": round(best_state["loss"], 5),
+                "baseline_metrics": base_metrics.get("primary", {}),
+                "final_metrics": base_metrics.get("primary", {}),
+                "continuous_optimum": best_state["updates"],
+                "changes": [],
+                "final_netlist": netlist,
+                "baseline_chart": base_chart,
+                "final_chart": base_chart,
+                "convergence": [{"eval": h["eval"], "loss": h["loss"]} for h in history],
+            }
 
         # Evaluate Cartesian neighborhood for <= 3 params (at most 27 combos), else coordinate descent
         combos: list[dict[str, str]] = []
@@ -530,7 +619,6 @@ def optimize_circuit_parameters(
             for prod in itertools.product(*(x[1] for x in neighbor_lists)):
                 combos.append(dict(zip(names_k, prod)))
         else:
-            # Start from nearest snapped values, then perturb 1 param at a time
             base_snap = {n: vals[len(vals) // 2] for n, vals in neighbor_lists}
             combos.append(base_snap)
             for n, vals in neighbor_lists:
@@ -562,10 +650,9 @@ def optimize_circuit_parameters(
                             min_power_w=min_res_power_w if kind == "R" else 0.0,
                             prefer_c0g=prefer_c0g if kind == "C" else False,
                         )
-                        if not lm.get("basic_library"):
+                        if not (lm.get("basic_library") and lm.get("exact_match")):
                             non_basic_cnt += 1
-                # Small cost penalty for extended-library parts (prefers 0-fee SMT basic parts when loss is close!)
-                rank_loss = raw_loss + non_basic_cnt * 0.35
+                rank_loss = raw_loss + non_basic_cnt * 0.50
             return rank_loss, raw_loss, upd, c_net, sim, m
 
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -583,6 +670,21 @@ def optimize_circuit_parameters(
         final_metrics = extract_metrics(final_sim, output_node=output_node, input_node=input_node)
         final_loss = _compute_loss(final_metrics.get("primary", {})) if final_sim.ok else 1e5
 
+    params_valid, param_errors = _check_params_valid(chosen_updates)
+    final_primary = final_metrics.get("primary", {}) if final_sim.ok else {}
+    nominal_passed, spec_failures = _check_spec_pass(final_primary) if final_sim.ok else (False, ["simulation_failed"])
+    can_auto_apply = bool(final_sim.ok and params_valid and nominal_passed)
+
+    if not params_valid:
+        infeasible_reasons.extend(param_errors)
+        final_netlist = netlist
+        final_changes = []
+        final_primary = base_metrics.get("primary", {})
+    elif not nominal_passed:
+        infeasible_reasons.append(
+            f"在当前参数上下限约束内未找到同时满足全部指标的组合（越限项：{'; '.join(spec_failures)}，最小 loss={round(final_loss, 4)}）"
+        )
+
     from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
 
     lcsc_recs: list[dict[str, Any]] = []
@@ -598,12 +700,21 @@ def optimize_circuit_parameters(
                 prefer_c0g=prefer_c0g if k == "C" else False,
             )
             lcsc_recs.append({"designator": ch["target"], "value": ch["new"], **lm})
-            fee_saved += float(lm.get("extended_fee_saved_cny", 0.0))
+            if lm.get("basic_library") and lm.get("exact_match"):
+                fee_saved += float(lm.get("extended_fee_saved_cny", 0.0))
 
-    final_chart = extract_chart_series(final_sim, output_node=output_node, input_node=input_node) if final_sim.ok else {}
+    final_chart = extract_chart_series(final_sim, output_node=output_node, input_node=input_node) if (final_sim.ok and params_valid) else base_chart
 
     return {
-        "ok": bool(final_sim.ok),
+        "ok": bool(final_sim.ok and params_valid),
+        "simulation_ok": bool(final_sim.ok),
+        "params_valid": params_valid,
+        "feasible": bool(final_sim.ok and params_valid and nominal_passed),
+        "nominal_passed": nominal_passed,
+        "all_specs_passed": nominal_passed,
+        "can_auto_apply": can_auto_apply,
+        "spec_failures": spec_failures,
+        "infeasible_reason": "；".join(infeasible_reasons) if infeasible_reasons else "",
         "evaluations": len(history) + discrete_evals,
         "continuous_evaluations": len(history),
         "discrete_neighborhood_evaluations": discrete_evals,
@@ -614,7 +725,7 @@ def optimize_circuit_parameters(
         "baseline_loss": round(_compute_loss(base_metrics.get("primary", {})), 5),
         "final_loss": round(final_loss, 5),
         "baseline_metrics": base_metrics.get("primary", {}),
-        "final_metrics": final_metrics.get("primary", {}),
+        "final_metrics": final_primary,
         "continuous_optimum": best_state["updates"],
         "changes": final_changes,
         "final_netlist": final_netlist,

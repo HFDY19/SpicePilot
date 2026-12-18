@@ -25,6 +25,7 @@ from spicepilot.spice.lceda_topology import (
     clean_eda_value,
     infer_goal_plan,
     load_lceda_file,
+    resolve_effective_spec,
     slice_subcircuit_topology,
     topology_to_spice,
 )
@@ -81,6 +82,7 @@ __all__ = [
     "clean_eda_value",
     "infer_goal_plan",
     "load_lceda_file",
+    "resolve_effective_spec",
     "slice_subcircuit_topology",
     "topology_to_spice",
     "estimate_mlcc_dc_bias_factor",

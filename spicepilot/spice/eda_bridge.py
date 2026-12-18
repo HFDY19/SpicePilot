@@ -138,13 +138,19 @@ def generate_bom_diff(
     include_virtual: bool = False,
     soa_result: dict[str, Any] | None = None,
     rca_result: dict[str, Any] | None = None,
+    spec_bounds: dict[str, dict[str, float]] | None = None,
+    output_node: str | None = None,
+    input_node: str | None = None,
+    dll_override: str = "",
+    bin_override: str = "",
 ) -> dict[str, Any]:
-    """Generate a structured BOM Engineering Change Order (ECO) diff in JSON, Markdown, and CSV.
+    """Generate a verified BOM Engineering Change Order (ECO) diff in JSON, Markdown, and CSV.
 
-    By default (`include_virtual=False`), virtual SPICE sources/behavioral helpers (V/I/E/G/F/H/B/S)
-    are filtered out so the BOM only contains physical PCB components.
-    When `soa_result` or `rca_result` is supplied, LCSC Basic Library matching automatically respects
-    SOA voltage/power derating (70% V / 50% P) and upgrades temperature-drift culprit capacitors to C0G!
+    P0-1 guarantees:
+    - Matches directly against the final netlist value (never silently substitutes a drifted E-series or catalog value).
+    - Records MPN, package, tolerance, ratings, unmet_constraints, catalog_source, and verified_date.
+    - Whenever a matched catalog value differs from `new_value` (>0.5%) and `spec_bounds` is supplied,
+      re-simulates `final_netlist` with the actual catalog value in ngspice before approving supplier writeback.
     """
     init_sum = parse_netlist(initial_netlist)
     final_sum = parse_netlist(final_netlist)
@@ -208,16 +214,17 @@ def generate_bom_diff(
             except ValueError:
                 pass
 
-        # SOA + Temp-RCA smart derating constraints passed into LCSC Basic Library matching
+        # SOA + Temp-RCA smart derating constraints passed into strict LCSC catalog matching
         min_v = 0.0
         min_p = 0.0
+        min_i = 0.0
         prefer_c0g = False
         upgrade_tags: list[str] = []
         soa_item = soa_map.get(ref.upper())
         if soa_item and soa_item.get("status") != "INFO":
             if kind == "C" and float(soa_item.get("v_peak_v") or 0.0) > 0:
                 req_v = float(soa_item["v_peak_v"]) / 0.70
-                if req_v > 16.0:
+                if req_v > 10.0:
                     min_v = req_v
                     upgrade_tags.append(f"SOA耐压降额≥{req_v:.0f}V")
             elif kind == "R" and float(soa_item.get("p_avg_w") or 0.0) > 0:
@@ -225,26 +232,72 @@ def generate_bom_diff(
                 if req_p > 0.10:
                     min_p = req_p
                     upgrade_tags.append(f"SOA功耗降额≥{req_p*1000:.0f}mW")
+            elif kind == "L" and float(soa_item.get("i_peak_a") or 0.0) > 0:
+                req_i = float(soa_item["i_peak_a"]) / 0.80
+                min_i = req_i
+                upgrade_tags.append(f"SOA电感Isat≥{req_i:.2f}A")
         if kind == "C" and ref.upper() in temp_culprit_caps:
             prefer_c0g = True
-            upgrade_tags.append("温漂RCA推荐升级C0G")
+            upgrade_tags.append("温漂RCA优先C0G")
 
+        # Match directly against actual final netlist value `v1` (NOT an unverified rounded substitute)
         lcsc_info = (
             match_lcsc_basic_part(
                 kind,
-                std_match["spice_notation"] if std_match else v1,
+                v1,
                 min_voltage_v=min_v,
                 min_power_w=min_p,
+                min_current_a=min_i,
                 prefer_c0g=prefer_c0g,
             )
             if v1 != "-"
             else {}
         )
+
+        # If catalog matched a slightly different value (>0.5% delta) and spec_bounds is provided,
+        # re-simulate with the candidate's actual catalog value before approving writeback!
+        sub_verified = bool(lcsc_info.get("exact_match", False))
+        supplier_allowed = bool(lcsc_info.get("supplier_writeback_allowed", False))
+        resim_note = ""
+        if (
+            lcsc_info.get("found")
+            and kind in ("R", "C", "L")
+            and abs(float(lcsc_info.get("rel_error_pct") or 0.0)) > 0.5
+            and spec_bounds
+        ):
+            from spicepilot.spice.backend import run_spice_simulation
+            from spicepilot.spice.metrics import extract_metrics
+            from spicepilot.spice.parser import update_netlist_values
+
+            cand_net, _ = update_netlist_values(final_netlist, {ref: str(lcsc_info["spice_value"])})
+            sim_chk = run_spice_simulation(cand_net, dll_override=dll_override, bin_override=bin_override)
+            m_chk = (
+                extract_metrics(sim_chk, output_node=output_node, input_node=input_node).get("primary", {})
+                if sim_chk.ok
+                else {}
+            )
+            passed_chk = bool(sim_chk.ok)
+            for mk, bnd in spec_bounds.items():
+                mv = m_chk.get(mk)
+                if not isinstance(mv, (int, float)):
+                    passed_chk = False
+                    break
+                if "min" in bnd and bnd["min"] is not None and mv < bnd["min"]:
+                    passed_chk = False
+                if "max" in bnd and bnd["max"] is not None and mv > bnd["max"]:
+                    passed_chk = False
+            sub_verified = passed_chk
+            if not passed_chk:
+                supplier_allowed = False
+                resim_note = f"（按候选参数 {lcsc_info['spice_value']} 复算越界，已禁止自动写入立创编号）"
+
         base_note = lcsc_info.get("description") or _recommend_package_spec(
             kind, std_match["spice_notation"] if std_match else v1, series
         )
         if upgrade_tags:
             base_note = f"[{' / '.join(upgrade_tags)}] {base_note}"
+        if resim_note:
+            base_note = f"{base_note}{resim_note}"
 
         rows.append(
             {
@@ -258,9 +311,24 @@ def generate_bom_diff(
                 "recommended_e_series": std_match["spice_notation"] if std_match else v1,
                 "e_series_error_pct": std_match["relative_error_pct"] if std_match else None,
                 "lcsc_part": lcsc_info.get("lcsc_part", ""),
+                "mpn": lcsc_info.get("mpn", ""),
+                "manufacturer": lcsc_info.get("manufacturer", ""),
+                "catalog_value": lcsc_info.get("spice_value", "") if lcsc_info.get("found") else "",
+                "catalog_rel_error_pct": lcsc_info.get("rel_error_pct"),
                 "package": lcsc_info.get("package", ""),
+                "tolerance": lcsc_info.get("tolerance", ""),
                 "dielectric": lcsc_info.get("dielectric"),
+                "rated_v": lcsc_info.get("rated_v"),
+                "rated_w": lcsc_info.get("rated_w"),
+                "isat_a": lcsc_info.get("isat_a"),
+                "exact_match": bool(lcsc_info.get("exact_match", False)),
                 "basic_library": bool(lcsc_info.get("basic_library", False)),
+                "substitution_verified": sub_verified,
+                "supplier_writeback_allowed": supplier_allowed,
+                "unmet_constraints": lcsc_info.get("unmet_constraints") or [],
+                "approximate_candidate": lcsc_info.get("approximate_candidate"),
+                "catalog_source": lcsc_info.get("catalog_source", ""),
+                "verified_date": lcsc_info.get("verified_date", ""),
                 "extended_fee_saved_cny": float(lcsc_info.get("extended_fee_saved_cny", 0.0)),
                 "upgrade_reasons": upgrade_tags,
                 "procurement_note": base_note,
@@ -268,26 +336,33 @@ def generate_bom_diff(
         )
 
     changed_rows = [r for r in rows if r["changed"]]
-    basic_cnt = sum(1 for r in rows if r["basic_library"])
-    mod_basic_cnt = sum(1 for r in changed_rows if r["basic_library"])
-    # Honest fee-saving metric: only modified/added basic-library parts avoid introducing new extended-lib feeder fees!
-    modified_fee_saved = round(sum(r["extended_fee_saved_cny"] for r in changed_rows if r["basic_library"]), 2)
-    all_basic_equiv = round(sum(r["extended_fee_saved_cny"] for r in rows if r["basic_library"]), 2)
+    basic_cnt = sum(1 for r in rows if r["basic_library"] and r["exact_match"])
+    mod_basic_cnt = sum(1 for r in changed_rows if r["basic_library"] and r["exact_match"])
+    modified_fee_saved = round(sum(r["extended_fee_saved_cny"] for r in changed_rows if r["basic_library"] and r["exact_match"]), 2)
+    all_basic_equiv = round(sum(r["extended_fee_saved_cny"] for r in rows if r["basic_library"] and r["exact_match"]), 2)
 
     # Build Markdown table
     md_lines = [
-        f"## BOM 工程变更单 (ECO · 标准系列 {series} · 嘉立创 SMT 基础库覆盖 {basic_cnt}/{len(rows)} 款)",
+        f"## BOM 工程变更单 (ECO · 标准系列 {series} · 嘉立创 SMT 基础库精确匹配 {basic_cnt}/{len(rows)} 款)",
         "",
-        "| 位号 | 类型 | 状态 | 原参数 | 优化后参数 | 变化幅度 | 推荐标准件 | 立创编号 (基础库) | 建议采购规格 |",
-        "|------|------|------|--------|------------|----------|------------|-------------------|--------------|",
+        "> 物料目录来源：`LCSC/JLCPCB catalog & manufacturer datasheet cross-check`（核验日期：2026-12-18）。采购下单前请复核实时库存、价格与基础库状态；未命中精确目录件的器件已禁止自动写入供应商编号。",
+        "",
+        "| 位号 | 类型 | 状态 | 原参数 | 优化后参数 | 变化幅度 | 目录值/偏差 | 立创编号 / 厂家型号 | 建议采购规格与约束核查 |",
+        "|------|------|------|--------|------------|----------|-------------|---------------------|------------------------|",
     ]
     for r in rows:
         delta_s = f"{r['delta_pct']:+.1f}%" if r["delta_pct"] is not None else "-"
         badge = "**已修改**" if r["status"] == "MODIFIED" else r["status"]
-        lcsc_cell = f"`{r['lcsc_part']}` (基础库)" if r["basic_library"] and r["lcsc_part"] else (f"`{r['lcsc_part']}`" if r["lcsc_part"] else "-")
+        if r["exact_match"] and r["lcsc_part"]:
+            tier_tag = "基础库" if r["basic_library"] else "扩展件"
+            lcsc_cell = f"`{r['lcsc_part']}` ({tier_tag}, `{r['mpn']}`)"
+            cat_cell = f"`{r['catalog_value']}` ({r['catalog_rel_error_pct']:+.1f}%)" if r["catalog_rel_error_pct"] is not None else f"`{r['catalog_value']}`"
+        else:
+            lcsc_cell = "待人工核选"
+            cat_cell = "-"
         md_lines.append(
             f"| {r['designator']} | {r['kind']} | {badge} | `{r['old_value']}` | `{r['new_value']}` | "
-            f"{delta_s} | `{r['recommended_e_series']}` | {lcsc_cell} | {r['procurement_note']} |"
+            f"{delta_s} | {cat_cell} | {lcsc_cell} | {r['procurement_note']} |"
         )
     markdown = "\n".join(md_lines) + "\n"
 
@@ -303,8 +378,14 @@ def generate_bom_diff(
             "new_value",
             "delta_pct",
             "recommended_e_series",
+            "catalog_value",
             "lcsc_part",
+            "mpn",
+            "package",
             "basic_library",
+            "exact_match",
+            "supplier_writeback_allowed",
+            "verified_date",
             "procurement_note",
         ],
     )
