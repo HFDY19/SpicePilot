@@ -896,7 +896,7 @@ class SpiceToolRuntime:
 
             if tool_name == "synthesize_datasheet_model":
                 res = synthesize_datasheet_model(
-                    model_name=str(arguments.get("model_name") or "CUSTOM_IC"),
+                    part_name=str(arguments.get("model_name") or arguments.get("part_name") or "CUSTOM_IC"),
                     category=str(arguments.get("category") or "opamp"),
                     specs=arguments.get("specs") or {},
                     dll_override=self.dll_override,

@@ -988,8 +988,15 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
         topo_map = payload.get("topology_map")
 
         def _run() -> dict[str, Any]:
-            # If caller omitted spec_bounds, derive a sensible ±8% band around nominal
+            # If caller omitted spec_bounds, derive from goal first, then fallback to ±8% around nominal
             bounds = spec_bounds
+            if not bounds and str(payload.get("goal") or "").strip():
+                bounds = infer_goal_plan(
+                    netlist=net,
+                    goal=str(payload.get("goal") or ""),
+                    output_node=out_node,
+                    input_node=in_node,
+                ).get("spec_bounds")
             if not bounds:
                 sim0 = run_spice_simulation(
                     net, dll_override=config.ngspice_dll_path, bin_override=config.ngspice_bin_path
@@ -1053,6 +1060,8 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
                 boundary_before=payload.get("boundary_before"),
                 boundary_after=payload.get("boundary_after"),
                 rca_result=payload.get("rca_result"),
+                soa_result=payload.get("soa_result"),
+                spec_bounds=payload.get("spec_bounds"),
                 report_markdown=str(payload.get("report_markdown") or ""),
                 e_series=str(payload.get("e_series") or "E24"),
                 dll_override=config.ngspice_dll_path,
@@ -1111,6 +1120,7 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
             value_str=value,
             min_voltage_v=float(payload.get("min_voltage_v", 0.0)),
             min_power_w=float(payload.get("min_power_w", 0.0)),
+            min_current_a=float(payload.get("min_current_a", 0.0)),
             prefer_c0g=bool(payload.get("prefer_c0g", False)),
         )
 

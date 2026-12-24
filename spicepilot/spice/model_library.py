@@ -693,6 +693,8 @@ def synthesize_datasheet_model(
     category: str,
     specs: dict[str, Any],
     verify: bool = True,
+    dll_override: str = "",
+    bin_override: str = "",
 ) -> dict[str, Any]:
     """Synthesize a parameterized SPICE .subckt/.model from datasheet specs and self-verify in ngspice."""
     import math
@@ -754,7 +756,7 @@ def synthesize_datasheet_model(
             )
         notes.append(f"合成 {pins} 脚运放宏模型 `{safe_part}` (GBW={gbw/1e6:.2f} MHz, Aol={aol:g}, Rout={rout}Ω)")
         if verify:
-            sim = run_spice_simulation(tb)
+            sim = run_spice_simulation(tb, dll_override=dll_override, bin_override=bin_override)
             m = extract_metrics(sim, output_node="out", input_node="in").get("primary", {})
             verification = {
                 "testbench_ok": sim.ok,
@@ -781,7 +783,8 @@ def synthesize_datasheet_model(
         if verify:
             tb_nom = f"* LDO Nom\nVin in 0 DC {vout + vdo + 1.5:.2f}\nXu1 in 0 out {safe_part}\nRload out 0 33\n.op\n{spice_model}\n.end\n"
             tb_do = f"* LDO Dropout\nVin in 0 DC {vout + vdo * 0.4:.2f}\nXu1 in 0 out {safe_part}\nRload out 0 33\n.op\n{spice_model}\n.end\n"
-            s1, s2 = run_spice_simulation(tb_nom), run_spice_simulation(tb_do)
+            s1 = run_spice_simulation(tb_nom, dll_override=dll_override, bin_override=bin_override)
+            s2 = run_spice_simulation(tb_do, dll_override=dll_override, bin_override=bin_override)
             v1 = extract_metrics(s1).get("primary", {}).get("node_voltages_v", {}).get("out") if s1.ok else None
             v2 = extract_metrics(s2).get("primary", {}).get("node_voltages_v", {}).get("out") if s2.ok else None
             verification = {"testbench_ok": s1.ok and s2.ok, "vout_nominal_v": v1, "vout_in_dropout_v": v2}
@@ -798,7 +801,7 @@ def synthesize_datasheet_model(
         notes.append(f"合成 NMOS 模型 `{safe_part}` (Vto={vto}V, Rds(on)≈{rds}Ω, Ciss≈{ciss_pf}pF)")
         if verify:
             tb = f"* NMOS TB\nVdd dd 0 DC 5\nVg g 0 DC {vto + 3.0:.2f}\nRload dd d 10\nM1 d g 0 0 {safe_part}\n.op\n{spice_model}\n.end\n"
-            s = run_spice_simulation(tb)
+            s = run_spice_simulation(tb, dll_override=dll_override, bin_override=bin_override)
             vd = extract_metrics(s).get("primary", {}).get("node_voltages_v", {}).get("d") if s.ok else None
             verification = {"testbench_ok": s.ok, "v_drain_on_v": vd}
 
@@ -813,7 +816,7 @@ def synthesize_datasheet_model(
         notes.append(f"合成二极管模型 `{safe_part}` (Vf≈{vf}V, RS={rs}Ω, BV={bv}V)")
         if verify:
             tb = f"* Diode TB\nVin in 0 DC 5\nR1 in a 47\nD1 a 0 {safe_part}\n.op\n{spice_model}\n.end\n"
-            s = run_spice_simulation(tb)
+            s = run_spice_simulation(tb, dll_override=dll_override, bin_override=bin_override)
             va = extract_metrics(s).get("primary", {}).get("node_voltages_v", {}).get("a") if s.ok else None
             verification = {"testbench_ok": s.ok, "measured_vf_v": va}
     else:
@@ -822,6 +825,9 @@ def synthesize_datasheet_model(
     return {
         "ok": bool(verification.get("testbench_ok", True)),
         "part_name": safe_part,
+        "model_name": safe_part,
+        "model_tier": "datasheet_synthesized",
+        "scope_and_limitations": "基于数据手册关键参数自动合成并通过 ngspice 测试台自检的行为模型，未覆盖温漂/封装寄生与极限非线性",
         "category": cat,
         "spice_model": spice_model,
         "verification": verification,

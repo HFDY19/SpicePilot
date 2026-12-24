@@ -1740,12 +1740,33 @@ def infer_goal_plan(
             objectives["f_3db_hz"] = {"max": round(fc, 2), "weight": 2.5}
             notes.append(f"推导单边截止频率上限 f_-3dB <= {fc:g} Hz")
         else:
-            tol_frac = (float(tol_pct_s) / 100.0) if tol_pct_s else 0.08
-            if not tol_pct_s:
-                default_assumptions.append(f"截止频率未注明容差，默认按 ±8%（{round(fc*0.92,2)}~{round(fc*1.08,2)} Hz）验收")
-            spec_bounds["f_3db_hz"] = {"min": round(fc * (1.0 - tol_frac), 2), "max": round(fc * (1.0 + tol_frac), 2)}
-            objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
-            notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz (±{tol_frac*100:g}% 规格窗口)")
+            # Check for explicit frequency range right after target (e.g. "950Hz~1050Hz" or "950~1050 Hz")
+            tail_fc = text[m_fc.end() : m_fc.end() + 36]
+            m_fc_rng = re.search(
+                r"(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)?\s*[~～\-–至]\s*(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)",
+                tail_fc,
+                re.IGNORECASE,
+            )
+            if m_fc_rng and not tol_pct_s:
+                matched_spans.append((m_fc.end() + m_fc_rng.start(), m_fc.end() + m_fc_rng.end()))
+                u2 = m_fc_rng.group(4)
+                u1 = m_fc_rng.group(2) or u2
+                f_lo = _parse_freq_hz(m_fc_rng.group(1), u1)
+                f_hi = _parse_freq_hz(m_fc_rng.group(3), u2)
+                if f_hi > f_lo:
+                    spec_bounds["f_3db_hz"] = {"min": round(f_lo, 2), "max": round(f_hi, 2)}
+                    objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
+                    notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz（显式范围 {f_lo:g}~{f_hi:g} Hz）")
+                else:
+                    spec_bounds["f_3db_hz"] = {"min": round(fc * 0.92, 2), "max": round(fc * 1.08, 2)}
+                    objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
+            else:
+                tol_frac = (float(tol_pct_s) / 100.0) if tol_pct_s else 0.08
+                if not tol_pct_s:
+                    default_assumptions.append(f"截止频率未注明容差，默认按 ±8%（{round(fc*0.92,2)}~{round(fc*1.08,2)} Hz）验收")
+                spec_bounds["f_3db_hz"] = {"min": round(fc * (1.0 - tol_frac), 2), "max": round(fc * (1.0 + tol_frac), 2)}
+                objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
+                notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz (±{tol_frac*100:g}% 规格窗口)")
 
     # 2. Parse peaking / Butterworth flatness BEFORE standalone signed dB fallback
     m_pk = re.search(r"(?:谐振峰|peaking)([^\d]{0,12})(\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
@@ -1807,12 +1828,25 @@ def infer_goal_plan(
             objectives["dc_gain_db"] = {"max": round(g_db_val, 3), "weight": 3.0}
             notes.append(f"推导单边增益上限 <= {g_db_val:g} dB")
         else:
-            tol_db = float(tol_db_s) if tol_db_s else 0.6
-            if not tol_db_s:
-                default_assumptions.append(f"增益未注明容差，默认按 ±0.6 dB（{round(g_db_val-0.6,2)}~{round(g_db_val+0.6,2)} dB）验收")
-            spec_bounds["dc_gain_db"] = {"min": round(g_db_val - tol_db, 3), "max": round(g_db_val + tol_db, 3)}
-            objectives["dc_gain_db"] = {"target": g_db_val, "weight": 3.0}
-            notes.append(f"推导目标直流增益 = {g_db_val:g} dB (±{tol_db:g} dB)")
+            tail_db = text[m_db.end() : m_db.end() + 28] if m_db else ""
+            m_db_rng = re.search(
+                r"([+-]?\d+(?:\.\d+)?)\s*(?:dB)?\s*[~～\-–至]\s*([+-]?\d+(?:\.\d+)?)\s*dB",
+                tail_db,
+                re.IGNORECASE,
+            )
+            if m_db and m_db_rng and not tol_db_s:
+                matched_spans.append((m_db.end() + m_db_rng.start(), m_db.end() + m_db_rng.end()))
+                g_lo, g_hi = float(m_db_rng.group(1)), float(m_db_rng.group(2))
+                spec_bounds["dc_gain_db"] = {"min": round(min(g_lo, g_hi), 3), "max": round(max(g_lo, g_hi), 3)}
+                objectives["dc_gain_db"] = {"target": g_db_val, "weight": 3.0}
+                notes.append(f"推导目标直流增益 = {g_db_val:g} dB（显式范围 {g_lo:g}~{g_hi:g} dB）")
+            else:
+                tol_db = float(tol_db_s) if tol_db_s else 0.6
+                if not tol_db_s:
+                    default_assumptions.append(f"增益未注明容差，默认按 ±0.6 dB（{round(g_db_val-0.6,2)}~{round(g_db_val+0.6,2)} dB）验收")
+                spec_bounds["dc_gain_db"] = {"min": round(g_db_val - tol_db, 3), "max": round(g_db_val + tol_db, 3)}
+                objectives["dc_gain_db"] = {"target": g_db_val, "weight": 3.0}
+                notes.append(f"推导目标直流增益 = {g_db_val:g} dB (±{tol_db:g} dB)")
 
     # 4. Parse output ripple target (e.g. "纹波 < 30 mV", "纹波 ≤20 mV")
     m_rip = re.search(r"(?:纹波|ripple)[^\d]{0,14}(\d+(?:\.\d+)?)\s*(mV|V)", text, re.IGNORECASE)
@@ -1871,7 +1905,8 @@ def infer_goal_plan(
             c_end = idx + len(c_strip)
             pos = c_end
             covered = any(not (c_end <= s0 or idx >= s1) for s0, s1 in matched_spans)
-            if not covered and re.search(r"\d+\s*(?:Hz|kHz|MHz|dB|mV|V|mA|A|%|Ω|ohm|°C)", c_strip, re.IGNORECASE):
+            is_builtin_temp_clause = bool(re.search(r"温度.*°C|-?\d+\s*°C\s*[~～\-–至]\s*\d+\s*°C", c_strip, re.IGNORECASE))
+            if not covered and not is_builtin_temp_clause and re.search(r"\d+\s*(?:Hz|kHz|MHz|dB|mV|V|mA|A|%|Ω|ohm|°C)", c_strip, re.IGNORECASE):
                 unrecognized_clauses.append(c_strip)
 
     # 7. Auto-select tunable passive R/C/L components from netlist (excluding parasitic/load parts by default)

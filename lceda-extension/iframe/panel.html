@@ -749,6 +749,16 @@
     state.boundaryVerifiedNetlist = "";
     state.lastOptVerified = false;
     state.latestChanges = [];
+    // Reset stale KPI cards from previous schematic/case
+    $("kpiTemp").className = "kpi-box";
+    $("kpiTempVal").textContent = "--";
+    $("kpiTempSub").textContent = "等待边界搜索";
+    $("kpiLoad").className = "kpi-box";
+    $("kpiLoadVal").textContent = "--";
+    $("kpiLoadSub").textContent = "自动识别负载器件";
+    $("kpiTol").className = "kpi-box";
+    $("kpiTolVal").textContent = "--";
+    $("kpiTolSub").textContent = "R±5% / C±10% / L±10%";
     $("netlistInput").value = state.currentNetlist;
     $("outNodeInput").value = res.output_node || "vout";
     $("inNodeInput").value = res.input_node || "vin";
@@ -885,6 +895,7 @@
         method: "POST",
         body: JSON.stringify({
           netlist: state.currentNetlist,
+          goal: $("goalInput").value,
           output_node: $("outNodeInput").value.trim() || "vout",
           input_node: $("inNodeInput").value.trim() || null,
           spec_bounds: Object.keys(state.specBounds).length ? state.specBounds : null,
@@ -1469,6 +1480,8 @@
           boundary_before: state.boundaryBefore,
           boundary_after: state.boundaryAfter,
           rca_result: state.rcaResult,
+          soa_result: state.soaResult,
+          spec_bounds: Object.keys(state.specBounds || {}).length ? state.specBounds : null,
           report_markdown: state.lastReportMd,
           e_series: $("eSeriesSelect").value === "none" ? "E24" : $("eSeriesSelect").value,
         }),

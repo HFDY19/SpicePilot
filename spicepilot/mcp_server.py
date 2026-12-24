@@ -462,7 +462,7 @@ def spice_synthesize_model(
         specs = json.loads(specs_json) if specs_json else {}
     except json.JSONDecodeError as exc:
         return json.dumps({"ok": False, "error": f"Invalid specs_json: {exc}"}, ensure_ascii=False)
-    res = synthesize_datasheet_model(model_name=model_name, category=category, specs=specs)
+    res = synthesize_datasheet_model(part_name=model_name, category=category, specs=specs)
     return json.dumps(res, ensure_ascii=False)
 
 

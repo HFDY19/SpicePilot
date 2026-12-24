@@ -1304,11 +1304,24 @@ def lceda(
     tbl.add_column("修正前 (Baseline)")
     tbl.add_column("修正后 (Tuned)", style="green")
     tbl.add_row("标称达标", str(b_before["nominal"]["passed"]), str(b_after["nominal"]["passed"]))
-    tbl.add_row("安全温区 (°C)", str(b_before["temperature"]["safe_range_c"]), str(b_after["temperature"]["safe_range_c"]))
+    tbl.add_row(
+        "安全温区 (°C)",
+        str(b_before["temperature"].get("safe_ranges_c") or b_before["temperature"].get("safe_range_c")),
+        str(b_after["temperature"].get("safe_ranges_c") or b_after["temperature"].get("safe_range_c")),
+    )
     tbl.add_row("温度越界阈值 (°C)", str(b_before["temperature"]["failure_threshold_c"]), str(b_after["temperature"]["failure_threshold_c"]))
     tbl.add_row("负载安全范围", str(b_before["load"].get("safe_range")), str(b_after["load"].get("safe_range")))
     tbl.add_row("1x 容差最坏角", str(b_before["tolerance"]["passed_worst_case"]), str(b_after["tolerance"]["passed_worst_case"]))
     console.print(tbl)
+
+    from spicepilot.spice.soa_stress import run_soa_derating_check
+
+    soa_after = run_soa_derating_check(
+        final_net,
+        topology_map=conv["component_map"],
+        dll_override=cfg.ngspice_dll_path,
+        bin_override=cfg.ngspice_bin_path,
+    )
 
     # Step 5: Export reproducible project package (.zip)
     exp = export_reproducible_project(
@@ -1324,6 +1337,8 @@ def lceda(
         boundary_before=b_before,
         boundary_after=b_after,
         rca_result=rca_after,
+        soa_result=soa_after if soa_after.get("ok") else None,
+        spec_bounds=spec_bounds,
         report_markdown=report_md,
         e_series=e_series,
         dll_override=cfg.ngspice_dll_path,

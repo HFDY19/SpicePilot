@@ -644,6 +644,23 @@ def test_audit_p0_1_through_p0_5_and_p1_regressions() -> None:
     pcb_est = estimate_trace_parasitics(30.0, 0.3, 1.0, 2)
     assert "assumptions" in pcb_est and "stackup" in pcb_est["assumptions"]
 
+    # Round-4 Bug Hunt regressions: MCP + Agent synthesize_datasheet_model + explicit range goals
+    import spicepilot.mcp_server as ms
+    from spicepilot.tools.registry import SpiceToolRuntime
+
+    mcp_syn = json.loads(ms.spice_synthesize_model("SGM358", "opamp", '{"gbw_hz": 1400000, "pins": 5}'))
+    assert mcp_syn["ok"] is True and mcp_syn["model_tier"] == "datasheet_synthesized"
+    rt_syn = SpiceToolRuntime(initial_netlist=rc_net).execute(
+        "synthesize_datasheet_model",
+        {"model_name": "SGM358", "category": "opamp", "specs": {"gbw_hz": 1.4e6, "pins": 5}, "inject_into_netlist": False},
+    )
+    assert rt_syn["ok"] is True and rt_syn["part_name"] == "SGM358"
+
+    p_rng_f = infer_goal_plan(rc_net, "截止频率 1 kHz（允许范围 950Hz~1050Hz）")
+    assert p_rng_f["spec_bounds"]["f_3db_hz"] == {"min": 950.0, "max": 1050.0}
+    p_rng_g = infer_goal_plan(rc_net, "直流增益 20 dB（19.8~20.2 dB）")
+    assert p_rng_g["spec_bounds"]["dc_gain_db"] == {"min": 19.8, "max": 20.2}
+
 
 
 
