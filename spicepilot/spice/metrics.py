@@ -96,7 +96,6 @@ def _extract_ac_metrics(
     min_idx = int(np.argmin(mag_db))
     min_gain_db = float(mag_db[min_idx])
     min_freq_hz = float(freq[min_idx])
-    peaking_db = float(peak_gain_db - dc_gain_db)
 
     # Auto-classify filter topology: lowpass / highpass / bandpass / notch / allpass
     dc_drop = peak_gain_db - dc_gain_db
@@ -118,7 +117,25 @@ def _extract_ac_metrics(
     else:
         filter_type = "allpass"
 
-    ref_db = dc_gain_db if (filter_type == "lowpass" and abs(peaking_db) < 6.0) else peak_gain_db
+    # Compute topology-aware passband peaking_db (never compare highpass peak to DC attenuation!)
+    if filter_type == "highpass":
+        peaking_db = float(peak_gain_db - hf_gain_db)
+    elif filter_type == "lowpass":
+        peaking_db = float(peak_gain_db - dc_gain_db)
+    elif filter_type == "bandpass":
+        pb_pts = mag_db[mag_db >= peak_gain_db - 3.0]
+        peaking_db = float(peak_gain_db - float(np.median(pb_pts))) if len(pb_pts) >= 3 else 0.0
+    elif filter_type == "notch":
+        peaking_db = 0.0
+    else:
+        peaking_db = float(peak_gain_db - dc_gain_db)
+
+    if filter_type == "lowpass" and abs(peaking_db) < 6.0:
+        ref_db = dc_gain_db
+    elif filter_type == "highpass" and abs(peaking_db) < 6.0:
+        ref_db = hf_gain_db
+    else:
+        ref_db = peak_gain_db
     target_db = ref_db - 3.0
 
     f_low_3db: float | None = None
@@ -230,44 +247,200 @@ def _extract_ac_metrics(
     return result
 
 
-def _compute_fft_thd(t_steady: np.ndarray, v_steady: np.ndarray) -> tuple[float | None, float | None]:
-    """Compute fundamental frequency and Total Harmonic Distortion (THD %) on a uniform resampled window."""
-    if len(t_steady) < 32:
+def _find_edge_crossings(
+    t: np.ndarray,
+    v: np.ndarray,
+    mid: float,
+    hyst: float,
+    rising: bool = True,
+) -> list[float]:
+    """Find hysteresis-filtered rising or falling threshold crossings with linear sub-sample interpolation."""
+    crossings: list[float] = []
+    if len(t) < 3:
+        return crossings
+    armed = (v[0] <= mid - hyst) if rising else (v[0] >= mid + hyst)
+    # Catch exact boundary start if waveform begins right at mid heading in the target direction
+    if rising and abs(v[0] - mid) <= max(1e-6, 0.02 * hyst) and v[1] > v[0]:
+        crossings.append(float(t[0]))
+    elif (not rising) and abs(v[0] - mid) <= max(1e-6, 0.02 * hyst) and v[1] < v[0]:
+        crossings.append(float(t[0]))
+
+    for i in range(len(v) - 1):
+        v0, v1 = float(v[i]), float(v[i + 1])
+        if rising:
+            if v0 <= mid - hyst:
+                armed = True
+            if armed and v0 < mid <= v1:
+                dv = v1 - v0
+                frac = (mid - v0) / dv if abs(dv) > 1e-18 else 0.0
+                crossings.append(float(t[i] + frac * (t[i + 1] - t[i])))
+                armed = False
+        else:
+            if v0 >= mid + hyst:
+                armed = True
+            if armed and v0 > mid >= v1:
+                dv = v1 - v0
+                frac = (mid - v0) / dv if abs(dv) > 1e-18 else 0.0
+                crossings.append(float(t[i] + frac * (t[i + 1] - t[i])))
+                armed = False
+    return crossings
+
+
+def _select_steady_period_window(
+    t: np.ndarray,
+    v: np.ndarray,
+    steady_window_frac: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Select steady-state window trimmed to an exact integer number of full cycles when periodic.
+
+    Returns (t_steady, v_steady, exact_cycles).
+    For switching converters with many cycles in the final 25%, stays strictly inside the final 25%.
+    For lower-frequency periodic AC waveforms (e.g. 1 kHz sine over 3 ms) whose envelope is already
+    settled earlier, expands back up to the settled start so >= 2 complete periods are captured.
+    """
+    t_end = float(t[-1])
+    t_nom_start = t_end * (1.0 - steady_window_frac)
+    nom_mask = t >= t_nom_start
+    if int(np.sum(nom_mask)) < 5:
+        nom_mask = np.ones_like(t, dtype=bool)
+    t_nom, v_nom = t[nom_mask], v[nom_mask]
+
+    def _detect_in_slice(ts: np.ndarray, vs: np.ndarray) -> tuple[list[float], float]:
+        vmin, vmax = float(np.min(vs)), float(np.max(vs))
+        vpp = vmax - vmin
+        if vpp < 1e-5:
+            return [], vpp
+        mid = 0.5 * (vmax + vmin)
+        hyst = 0.15 * (0.5 * vpp)
+        c_rise = _find_edge_crossings(ts, vs, mid, hyst, rising=True)
+        c_fall = _find_edge_crossings(ts, vs, mid, hyst, rising=False)
+        best = c_rise if len(c_rise) >= len(c_fall) else c_fall
+        return best, vpp
+
+    def _is_regular_periodic(crossings: list[float]) -> bool:
+        if len(crossings) < 3:
+            return False
+        periods = np.diff(crossings)
+        mean_p = float(np.mean(periods))
+        if mean_p <= 1e-12:
+            return False
+        return float(np.std(periods) / mean_p) <= 0.15
+
+    # 1. Try nominal steady tail first
+    cross_nom, vpp_nom = _detect_in_slice(t_nom, v_nom)
+    chosen_crossings: list[float] = []
+    if _is_regular_periodic(cross_nom):
+        chosen_crossings = cross_nom
+    else:
+        # 2. If fewer than 2 full cycles in the last 25%, inspect progressively wider windows
+        #    ONLY keeping cycles whose peak-to-peak amplitude and midpoint match the final cycle!
+        for frac in (0.55, 0.85, 1.0):
+            mask_w = t >= (t_end * (1.0 - frac))
+            tw, vw = t[mask_w], v[mask_w]
+            if len(tw) < 16:
+                continue
+            cw, vpp_w = _detect_in_slice(tw, vw)
+            if not _is_regular_periodic(cw):
+                continue
+            # Verify earlier cycles match the last cycle's envelope (avoid pulling in startup ramp!)
+            last_a, last_b = cw[-2], cw[-1]
+            m_last = (tw >= last_a) & (tw <= last_b)
+            if int(np.sum(m_last)) < 4:
+                continue
+            v_last = vw[m_last]
+            ref_min, ref_max = float(np.min(v_last)), float(np.max(v_last))
+            ref_vpp = max(ref_max - ref_min, 1e-9)
+            ref_mid = 0.5 * (ref_max + ref_min)
+
+            valid_start_idx = len(cw) - 2
+            for idx_c in range(len(cw) - 3, -1, -1):
+                mc = (tw >= cw[idx_c]) & (tw <= cw[idx_c + 1])
+                if int(np.sum(mc)) < 4:
+                    break
+                vc = vw[mc]
+                c_min, c_max = float(np.min(vc)), float(np.max(vc))
+                c_vpp = c_max - c_min
+                c_mid = 0.5 * (c_max + c_min)
+                if abs(c_vpp - ref_vpp) / ref_vpp <= 0.12 and abs(c_mid - ref_mid) <= 0.12 * ref_vpp:
+                    valid_start_idx = idx_c
+                else:
+                    break
+            settled_cw = cw[valid_start_idx:]
+            if len(settled_cw) >= 3:
+                chosen_crossings = settled_cw
+                break
+
+    if len(chosen_crossings) >= 3:
+        ta, tb = chosen_crossings[0], chosen_crossings[-1]
+        n_cycles = len(chosen_crossings) - 1
+        inner = (t > ta) & (t < tb)
+        va = float(np.interp(ta, t, v))
+        vb = float(np.interp(tb, t, v))
+        t_trim = np.concatenate(([ta], t[inner], [tb]))
+        v_trim = np.concatenate(([va], v[inner], [vb]))
+        if len(t_trim) >= 8:
+            return t_trim, v_trim, n_cycles
+
+    return t_nom, v_nom, 0
+
+
+def _compute_fft_thd(
+    t_steady: np.ndarray,
+    v_steady: np.ndarray,
+    exact_cycles: int = 0,
+) -> tuple[float | None, float | None]:
+    """Compute fundamental frequency and Total Harmonic Distortion (THD %) on integer-period steady data."""
+    if len(t_steady) < 32 or exact_cycles < 2:
         return None, None
     dur = float(t_steady[-1] - t_steady[0])
     if dur <= 1e-12:
         return None, None
-    ac_sig = v_steady - float(np.mean(v_steady))
+
+    # Use trapezoidal mean on exact integer cycles for DC removal
+    _trapz = getattr(np, "trapezoid", None) or np.trapz
+    dc_mean = float(_trapz(v_steady, t_steady) / dur)
+    ac_sig = v_steady - dc_mean
     if float(np.max(np.abs(ac_sig))) < 1e-3:
         return None, None
 
     n_fft = min(4096, max(256, int(2 ** np.ceil(np.log2(len(t_steady))))))
-    t_uni = np.linspace(t_steady[0], t_steady[-1], n_fft)
+    # endpoint=False guarantees exact periodicity in DFT when window spans exact integer cycles!
+    t_uni = np.linspace(t_steady[0], t_steady[-1], n_fft, endpoint=False)
     y_uni = np.interp(t_uni, t_steady, ac_sig)
-    window = np.hanning(n_fft)
-    spec = np.abs(np.fft.rfft(y_uni * window))
-    freqs = np.fft.rfftfreq(n_fft, d=dur / (n_fft - 1))
+    y_uni = y_uni - float(np.mean(y_uni))
 
-    # Ignore DC bins (0..2)
+    # Exact integer cycles -> rectangular window has zero leakage onto bin k = exact_cycles;
+    # for many cycles (>= 8), Hann window adds extra protection against slight period jitter.
+    if exact_cycles >= 8:
+        spec = np.abs(np.fft.rfft(y_uni * np.hanning(n_fft)))
+    else:
+        spec = np.abs(np.fft.rfft(y_uni))
+    freqs = np.fft.rfftfreq(n_fft, d=dur / n_fft)
+
     if len(spec) < 12:
         return None, None
-    spec[:3] = 0.0
+    # Zero ONLY DC bin 0 (NEVER zero bins 1..2, which may hold the fundamental!)
+    spec[0] = 0.0
     fund_idx = int(np.argmax(spec))
+    if fund_idx < 1:
+        return None, None
     fund_amp = float(spec[fund_idx])
     fund_hz = float(freqs[fund_idx])
     if fund_amp <= 1e-9 or fund_hz <= 0:
         return None, None
 
-    # Sum harmonics 2..7 within ±2 bins of each harmonic frequency
+    # Sum harmonics 2..7 around h * fund_idx without overlapping fundamental bin
     harm_sq = 0.0
+    search_rad = 1 if exact_cycles < 8 else 2
     for h in range(2, 8):
         target_f = fund_hz * h
         if target_f >= freqs[-1]:
             break
         h_idx = int(np.argmin(np.abs(freqs - target_f)))
-        lo = max(3, h_idx - 2)
-        hi = min(len(spec), h_idx + 3)
-        harm_sq += float(np.max(spec[lo:hi])) ** 2
+        lo = max(fund_idx + 1, h_idx - search_rad)
+        hi = min(len(spec), h_idx + search_rad + 1)
+        if lo < hi:
+            harm_sq += float(np.max(spec[lo:hi])) ** 2
 
     thd_pct = (np.sqrt(harm_sq) / fund_amp) * 100.0
     return round(fund_hz, 2), round(float(thd_pct), 3)
@@ -293,13 +466,9 @@ def _extract_tran_metrics(
     v = np.real(raw_v)
 
     t_end = float(t[-1])
-    t_steady_start = t_end * (1.0 - steady_window_frac)
-    steady_mask = t >= t_steady_start
-    if np.sum(steady_mask) < 5:
-        steady_mask = np.ones_like(t, dtype=bool)
-
-    t_steady = t[steady_mask]
-    v_steady = v[steady_mask]
+    t_steady, v_steady, exact_cycles = _select_steady_period_window(
+        t, v, steady_window_frac=steady_window_frac
+    )
     _trapz = getattr(np, "trapezoid", None) or np.trapz
     dt_steady = float(t_steady[-1] - t_steady[0]) if len(t_steady) >= 2 else 0.0
     if dt_steady > 1e-18:
@@ -312,13 +481,14 @@ def _extract_tran_metrics(
     v_min_ss = float(np.min(v_steady))
     v_max_ss = float(np.max(v_steady))
     ripple_vpp = float(v_max_ss - v_min_ss)
-    ripple_pct = float((ripple_vpp / abs(v_mean)) * 100.0) if abs(v_mean) > 1e-9 else 0.0
+    has_dc_ref = abs(v_mean) > max(1e-3, 0.05 * ripple_vpp)
+    ripple_pct = float((ripple_vpp / abs(v_mean)) * 100.0) if has_dc_ref else 0.0
 
     v_peak = float(np.max(v))
-    if v_mean > 0 and v[0] < 0.5 * v_mean:
+    if v_mean > 0 and has_dc_ref and v[0] < 0.5 * v_mean:
         reached_90 = np.where(v >= 0.9 * v_mean)[0]
         v_post_startup = v[reached_90[0] :] if len(reached_90) > 0 else v_steady
-    elif v_mean < 0 and v[0] > 0.5 * v_mean:
+    elif v_mean < 0 and has_dc_ref and v[0] > 0.5 * v_mean:
         reached_90 = np.where(v <= 0.9 * v_mean)[0]
         v_post_startup = v[reached_90[0] :] if len(reached_90) > 0 else v_steady
     else:
@@ -327,24 +497,24 @@ def _extract_tran_metrics(
     v_valley = float(np.min(v_post_startup))
     overshoot_pct = (
         float(((v_peak - v_mean) / abs(v_mean)) * 100.0)
-        if abs(v_mean) > 1e-9 and v_peak > v_mean
+        if has_dc_ref and v_peak > v_mean
         else 0.0
     )
     undershoot_pct = (
         float(((v_mean - v_valley) / abs(v_mean)) * 100.0)
-        if abs(v_mean) > 1e-9 and v_valley < v_mean
+        if has_dc_ref and v_valley < v_mean
         else 0.0
     )
 
     rise_time_s: float | None = None
-    if v_mean > 0 and v[0] < 0.1 * v_mean:
+    if v_mean > 0 and has_dc_ref and v[0] < 0.1 * v_mean:
         idx_10 = np.where(v >= 0.1 * v_mean)[0]
         idx_90 = np.where(v >= 0.9 * v_mean)[0]
         if len(idx_10) > 0 and len(idx_90) > 0 and idx_90[0] >= idx_10[0]:
             rise_time_s = float(t[idx_90[0]] - t[idx_10[0]])
 
     settling_time_s: float | None = None
-    if abs(v_mean) > 1e-9:
+    if has_dc_ref:
         tol = max(0.02 * abs(v_mean), ripple_vpp * 0.6)
         outside = np.where(np.abs(v - v_mean) > tol)[0]
         if len(outside) > 0 and outside[-1] < len(t) - 1:
@@ -352,7 +522,7 @@ def _extract_tran_metrics(
         elif len(outside) == 0:
             settling_time_s = 0.0
 
-    fund_hz, thd_pct = _compute_fft_thd(t_steady, v_steady)
+    fund_hz, thd_pct = _compute_fft_thd(t_steady, v_steady, exact_cycles=exact_cycles)
 
     return {
         "analysis": "tran",

@@ -212,10 +212,33 @@ class NetlistSummary:
         }
 
 
-def parse_netlist(netlist: str) -> NetlistSummary:
-    """Parse a SPICE netlist (including LCEDA/KiCad exported netlists) into structured info."""
+def join_spice_continuations(netlist: str) -> list[tuple[int, str]]:
+    """Join standard SPICE '+' continuation lines with their preceding statement, preserving start line_no."""
     lines = netlist.splitlines()
-    title = lines[0].strip() if lines else ""
+    joined: list[tuple[int, str]] = []
+    for idx, raw in enumerate(lines, start=1):
+        if idx == 1:
+            joined.append((1, raw))
+            continue
+        stripped = raw.strip()
+        if stripped.startswith("+") and joined:
+            # Attach to the last non-blank, non-comment statement
+            cont_body = stripped[1:].strip()
+            for j in range(len(joined) - 1, 0, -1):
+                prev_no, prev_text = joined[j]
+                ps = prev_text.strip()
+                if ps and not ps.startswith("*"):
+                    joined[j] = (prev_no, f"{prev_text.rstrip()} {cont_body}")
+                    break
+            continue
+        joined.append((idx, raw))
+    return joined
+
+
+def parse_netlist(netlist: str) -> NetlistSummary:
+    """Parse a SPICE netlist (including LCEDA/KiCad exported netlists and '+' continuation lines) into structured info."""
+    logical_lines = join_spice_continuations(netlist)
+    title = logical_lines[0][1].strip() if logical_lines else ""
     components: list[ComponentInfo] = []
     params: dict[str, str] = {}
     analyses: list[str] = []
@@ -224,7 +247,7 @@ def parse_netlist(netlist: str) -> NetlistSummary:
     node_set: set[str] = set()
 
     in_subckt = False
-    for idx, raw in enumerate(lines, start=1):
+    for idx, raw in logical_lines:
         stripped = raw.strip()
         if not stripped or stripped.startswith("*") or idx == 1:
             continue

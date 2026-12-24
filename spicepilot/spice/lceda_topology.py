@@ -20,18 +20,30 @@ POWER_RAIL_PATTERNS: list[tuple[re.Pattern[str], float]] = [
     (re.compile(r"^\+?15V(?:_.*)?$", re.IGNORECASE), 15.0),
     (re.compile(r"^\+?12V(?:_.*)?$", re.IGNORECASE), 12.0),
     (re.compile(r"^\+?9V(?:_.*)?$", re.IGNORECASE), 9.0),
-    (re.compile(r"^(?:\+?5V(?:_.*)?|VBUS|VCC_5V)$", re.IGNORECASE), 5.0),
-    (re.compile(r"^(?:\+?3V3|\+?3\.3V|VDD_3V3)$", re.IGNORECASE), 3.3),
-    (re.compile(r"^(?:\+?1V8|\+?1\.8V)$", re.IGNORECASE), 1.8),
+    (re.compile(r"^(?:\+?5V(?:_.*)?|VBUS(?:_.*)?|VCC_5V(?:_.*)?|VDD_5V(?:_.*)?)$", re.IGNORECASE), 5.0),
+    (re.compile(r"^(?:\+?3V3|\+?3\.3V)(?:_.*)?$", re.IGNORECASE), 3.3),
+    (re.compile(r"^(?:VCC|VDD|AVCC|AVDD|DVCC|DVDD|PVDD)_3(?:V3|\.3V)(?:_.*)?$", re.IGNORECASE), 3.3),
+    (re.compile(r"^(?:\+?2V5|\+?2\.5V)(?:_.*)?$", re.IGNORECASE), 2.5),
+    (re.compile(r"^(?:\+?1V8|\+?1\.8V)(?:_.*)?$", re.IGNORECASE), 1.8),
+    (re.compile(r"^(?:VCC|VDD|AVCC|AVDD|DVCC|DVDD|PVDD)_1(?:V8|\.8V)(?:_.*)?$", re.IGNORECASE), 1.8),
+    (re.compile(r"^(?:VCC|VDD|AVCC|AVDD|DVCC|DVDD|PVDD)_12V(?:_.*)?$", re.IGNORECASE), 12.0),
+    (re.compile(r"^(?:VCC|VDD|AVCC|AVDD|DVCC|DVDD|PVDD)_24V(?:_.*)?$", re.IGNORECASE), 24.0),
     (re.compile(r"^-24V(?:_.*)?$", re.IGNORECASE), -24.0),
     (re.compile(r"^-15V(?:_.*)?$", re.IGNORECASE), -15.0),
     (re.compile(r"^-12V(?:_.*)?$", re.IGNORECASE), -12.0),
     (re.compile(r"^-9V(?:_.*)?$", re.IGNORECASE), -9.0),
     (re.compile(r"^-5V(?:_.*)?$", re.IGNORECASE), -5.0),
     (re.compile(r"^(?:-3V3|-3\.3V)(?:_.*)?$", re.IGNORECASE), -3.3),
-    (re.compile(r"^(?:VCC|VDD|\+VCC|\+VDD)$", re.IGNORECASE), 5.0),
-    (re.compile(r"^(?:VEE|-VCC|-VDD)$", re.IGNORECASE), -5.0),
+    (re.compile(r"^(?:VBAT|V_BAT|BAT\+)(?:_.*)?$", re.IGNORECASE), 3.7),
+    (re.compile(r"^(?:VREF|V_REF)(?:_.*)?$", re.IGNORECASE), 2.5),
+    (re.compile(r"^(?:\+?(?:VCC|VDD|AVCC|AVDD|DVCC|DVDD|PVDD|VSYS))(?:_.*)?$", re.IGNORECASE), 5.0),
+    (re.compile(r"^(?:VEE|AVSS|DVSS|-VCC|-VDD)(?:_.*)?$", re.IGNORECASE), -5.0),
 ]
+
+_LIKELY_POWER_SANITIZED_RE = re.compile(
+    r"^(?:pos|neg)?(?:vcc|vdd|vee|vss|avcc|avdd|dvcc|dvdd|pvdd|avss|dvss|vbat|v_bat|vbus|vsys|vref|v_ref|\d+v\d*)(?:_.*)?$",
+    re.IGNORECASE,
+)
 
 # Designator prefixes that represent non-SPICE mechanical/connector symbols
 _SKIP_PREFIXES = ("CN", "CON", "J", "P", "H", "MNT", "FID", "TP", "MK", "MH", "NT", "BT_HOLDER")
@@ -112,9 +124,11 @@ def _infer_kind(designator: str, device_type: str = "", value: str = "") -> str:
         return "D"
     if d.startswith("FB") and re.match(r"^FB\d*", d):
         return "L"
+    if re.match(r"^F\d+", d) or d.startswith("FUSE"):
+        return "F"
     if d.startswith("SW") and re.match(r"^SW\d*", d):
         return "S"
-    if d.startswith(("RV", "RT", "RN")):
+    if d.startswith(("RV", "VR", "POT", "RT", "RN")):
         return "R"
     if d.startswith(("TVS", "ZD", "ESD")):
         return "D"
@@ -413,6 +427,7 @@ def _parse_esch_jsonl(
     text: str,
     document_name: str = "schematic.esch",
     symbol_pins: dict[str, list[dict[str, Any]]] | None = None,
+    sheet_prefix: str = "",
 ) -> dict[str, Any]:
     """Parse native EasyEDA Pro plaintext JSON-Lines (.esch) schematic records into uniform topology."""
     components: dict[str, dict[str, Any]] = {}
@@ -532,7 +547,13 @@ def _parse_esch_jsonl(
                 else:
                     parent_id = last_comp_id or ""
                     rest = rec[2:]
-                xy, tokens = _extract_xy_and_tokens(rest)
+                # EasyEDA Pro native PIN record may begin with two enum flags before (x, y):
+                # e.g. ["PIN", "e1", show_flag, type_flag, x, y, length, rotation, ...]
+                if len(rest) >= 4 and all(_is_number(rest[i]) for i in (0, 1, 2, 3)):
+                    xy = (float(rest[2]), float(rest[3]))
+                    tokens = [str(x).strip() for x in rest[4:] if isinstance(x, str) and str(x).strip()]
+                else:
+                    xy, tokens = _extract_xy_and_tokens(rest)
                 pin_num = tokens[0] if len(tokens) >= 1 else ""
                 pin_name = tokens[1] if len(tokens) >= 2 else pin_num
                 pin_net = tokens[2] if len(tokens) >= 3 else ""
@@ -744,7 +765,7 @@ def _parse_esch_jsonl(
         if r in root_labels and root_labels[r]:
             root_to_net[r] = _choose_net_label(root_labels[r])
         elif root_pin_count.get(r, 0) >= 2:
-            root_to_net[r] = f"N${auto_idx}"
+            root_to_net[r] = f"{sheet_prefix}N${auto_idx}"
             auto_idx += 1
 
     # Attach pins to their parent components with resolved nets
@@ -816,6 +837,63 @@ def load_lceda_file(file_path: str | Path) -> dict[str, Any]:
                 except Exception:
                     continue
 
+            # 2b. Parse DEVICE/*.edev mapping (device_uuid -> symbol_uuid) so .esch components resolve .esym pins
+            for df in [n for n in names if n.lower().endswith(".edev") and not n.endswith("/")]:
+                try:
+                    dev_text = zf.read(df).decode("utf-8", errors="replace")
+                    dev_keys: set[str] = {df, Path(df).name, Path(df).stem}
+                    sym_refs: list[str] = []
+                    stripped_dev = dev_text.lstrip()
+                    if stripped_dev.startswith("{"):
+                        d_obj = json.loads(stripped_dev)
+                        if isinstance(d_obj, dict):
+                            for k in ("uuid", "id", "deviceUuid", "device_id"):
+                                if d_obj.get(k):
+                                    dev_keys.add(str(d_obj[k]).strip())
+                            for k in ("symbol", "symbolUuid", "symbol_id", "symbolId"):
+                                if d_obj.get(k):
+                                    sym_refs.append(str(d_obj[k]).strip())
+                            attrs_obj = d_obj.get("attributes") or d_obj.get("attrs") or {}
+                            if isinstance(attrs_obj, dict):
+                                for k in ("Symbol", "symbol", "symbolUuid"):
+                                    if attrs_obj.get(k):
+                                        sym_refs.append(str(attrs_obj[k]).strip())
+                    else:
+                        for raw_dl in dev_text.splitlines():
+                            dl = raw_dl.strip()
+                            if not dl.startswith("["):
+                                continue
+                            rec = json.loads(dl)
+                            if not isinstance(rec, list) or len(rec) < 2:
+                                continue
+                            rt = str(rec[0]).strip().upper()
+                            if rt in ("HEAD", "DEVICE", "COMPONENT"):
+                                for it in rec[1:]:
+                                    if isinstance(it, dict):
+                                        for k in ("uuid", "id", "deviceUuid"):
+                                            if it.get(k):
+                                                dev_keys.add(str(it[k]).strip())
+                                        for k in ("symbol", "symbolUuid", "symbolId"):
+                                            if it.get(k):
+                                                sym_refs.append(str(it[k]).strip())
+                            elif rt == "ATTR" and len(rec) >= 4:
+                                ak = str(rec[-2]).strip().lower()
+                                av = str(rec[-1]).strip()
+                                if ak in ("symbol", "symboluuid", "symbol_id") and av:
+                                    sym_refs.append(av)
+                    for sref in sym_refs:
+                        matched_sp = (
+                            symbol_pins.get(sref)
+                            or symbol_pins.get(Path(sref).name)
+                            or symbol_pins.get(Path(sref).stem)
+                        )
+                        if matched_sp:
+                            for dk in dev_keys:
+                                symbol_pins.setdefault(dk, matched_sp)
+                            break
+                except Exception:
+                    continue
+
             # 3. Parse native EasyEDA Pro SHEET/*/*.esch (or any *.esch) JSON-Lines schematic sheets
             esch_files = [n for n in names if n.lower().endswith(".esch") and not n.endswith("/")]
             # Prioritize SHEET/*/*.esch first
@@ -823,9 +901,16 @@ def load_lceda_file(file_path: str | Path) -> dict[str, Any]:
             if esch_files:
                 merged_components: list[dict[str, Any]] = []
                 parsed_sheets: list[str] = []
-                for ef in esch_files:
+                multi_sheet = len(esch_files) > 1
+                for sheet_idx, ef in enumerate(esch_files, start=1):
                     text = zf.read(ef).decode("utf-8", errors="replace")
-                    parsed = _parse_esch_jsonl(text, document_name=ef, symbol_pins=symbol_pins or None)
+                    spref = f"S{sheet_idx}_" if multi_sheet else ""
+                    parsed = _parse_esch_jsonl(
+                        text,
+                        document_name=ef,
+                        symbol_pins=symbol_pins or None,
+                        sheet_prefix=spref,
+                    )
                     if parsed.get("components"):
                         merged_components.extend(parsed["components"])
                         parsed_sheets.append(ef)
@@ -1203,6 +1288,111 @@ def _classify_opamp_signal_pin(pname: str) -> tuple[str | None, str]:
     return None, ""
 
 
+def _split_unit_designator(designator: str) -> tuple[str, str]:
+    """Normalize EasyEDA Pro multi-unit IC designators (U1.1/U1.2, U1A/U1B) into (base, unit_suffix)."""
+    d = str(designator or "").strip()
+    m_dot = re.match(r"^([A-Za-z]+\d+)\.(\d+)$", d)
+    if m_dot:
+        return m_dot.group(1), m_dot.group(2)
+    m_let = re.match(r"^((?:U|IC|X)\d+)([A-Da-d])$", d, re.IGNORECASE)
+    if m_let:
+        return m_let.group(1), m_let.group(2).upper()
+    return d, ""
+
+
+def _merge_multi_unit_components(raw_comps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pre-merge multi-unit IC symbols (e.g. dual op-amp U1A/U1B or duplicate U1 entries).
+
+    Combines shared power rails (VCC/VDD/VEE/VSS/GND) from whichever unit carries them onto all
+    units, assigns unique unit tags to each sub-unit's signal pins so generic IN+/IN-/OUT names
+    never overwrite each other, and preserves per-unit primitiveIds for highlight/writeback.
+    """
+    groups: dict[str, list[tuple[int, dict[str, Any], str, str]]] = {}
+    for idx, comp in enumerate(raw_comps):
+        des = str(comp.get("designator") or "").strip()
+        if not des:
+            continue
+        base, usuf = _split_unit_designator(des)
+        val = str(comp.get("spiceValue") or comp.get("value") or comp.get("manufacturerPart") or comp.get("name") or "")
+        kind = _infer_kind(base, str(comp.get("deviceType") or ""), val)
+        if kind == "X":
+            groups.setdefault(base.upper(), []).append((idx, comp, base, usuf))
+
+    merge_indices: set[int] = set()
+    merged_by_first_idx: dict[int, dict[str, Any]] = {}
+
+    for _base_u, items in groups.items():
+        if len(items) < 2:
+            continue
+        first_idx = items[0][0]
+        base_des = items[0][2]
+        merged_pins: list[dict[str, Any]] = []
+        unit_meta: list[dict[str, Any]] = []
+        merged_other: dict[str, Any] = {}
+        val = ""
+        mpn = ""
+        name = ""
+        lcsc = ""
+        dev_type = ""
+
+        for u_ord, (orig_idx, comp, _b, usuf) in enumerate(items, start=1):
+            merge_indices.add(orig_idx)
+            orig_des = str(comp.get("designator") or base_des).strip()
+            unit_key = usuf or str(u_ord)
+            unit_meta.append(
+                {
+                    "unit_key": unit_key,
+                    "designator": orig_des,
+                    "primitiveId": str(comp.get("primitiveId") or f"sim_{orig_des}_{u_ord}"),
+                }
+            )
+            if not val:
+                val = str(comp.get("spiceValue") or comp.get("value") or "").strip()
+            if not mpn:
+                mpn = str(comp.get("manufacturerPart") or "").strip()
+            if not name:
+                name = str(comp.get("name") or "").strip()
+            if not lcsc:
+                lcsc = str(comp.get("lcscPart") or "").strip()
+            if not dev_type:
+                dev_type = str(comp.get("deviceType") or "").strip()
+            if isinstance(comp.get("otherProperty"), dict):
+                merged_other.update(comp["otherProperty"])
+
+            for p in comp.get("pins") or []:
+                p_copy = dict(p)
+                pname_u = str(p.get("pinName") or p.get("name") or p.get("pinNumber") or "").strip().upper()
+                op_role, parsed_uk = _classify_opamp_signal_pin(pname_u)
+                if op_role and not parsed_uk:
+                    # Tag unnumbered unit signal pins (IN+/IN-/OUT) with this sub-unit's unique key
+                    p_copy["_unit_key"] = unit_key
+                p_copy["_source_primitiveId"] = str(comp.get("primitiveId") or "")
+                p_copy["_source_designator"] = orig_des
+                merged_pins.append(p_copy)
+
+        merged_comp = dict(items[0][1])
+        merged_comp["designator"] = base_des
+        merged_comp["value"] = val or merged_comp.get("value") or ""
+        merged_comp["manufacturerPart"] = mpn or merged_comp.get("manufacturerPart") or ""
+        merged_comp["name"] = name or merged_comp.get("name") or ""
+        if lcsc:
+            merged_comp["lcscPart"] = lcsc
+        if dev_type:
+            merged_comp["deviceType"] = dev_type
+        merged_comp["otherProperty"] = merged_other
+        merged_comp["pins"] = merged_pins
+        merged_comp["_merged_units"] = unit_meta
+        merged_by_first_idx[first_idx] = merged_comp
+
+    out: list[dict[str, Any]] = []
+    for idx, comp in enumerate(raw_comps):
+        if idx in merged_by_first_idx:
+            out.append(merged_by_first_idx[idx])
+        elif idx not in merge_indices:
+            out.append(comp)
+    return out
+
+
 def topology_to_spice(
     topology: dict[str, Any],
     goal: str = "",
@@ -1218,6 +1408,7 @@ def topology_to_spice(
     raw_comps = _normalize_topology_components(topology)
     if not raw_comps:
         return {"ok": False, "error": "原理图拓扑中未检测到任何器件（components 为空）。"}
+    raw_comps = _merge_multi_unit_components(raw_comps)
 
     notes: list[str] = []
     missing_pin_connections: list[dict[str, str]] = []
@@ -1227,8 +1418,11 @@ def topology_to_spice(
     net_map: dict[str, list[str]] = {}
     all_nets: set[str] = set()
     power_rails: dict[str, float] = {}
+    opamp_supply_nets: set[str] = set()
     driven_nets: set[str] = set()
     node_degree: dict[str, int] = {}
+    resistor_edges: list[tuple[str, str, float]] = []
+    single_supply_opamps: list[dict[str, Any]] = []
     has_excitation_source = False
     has_single_supply_opamp = False
     load_component: str | None = None
@@ -1269,11 +1463,14 @@ def topology_to_spice(
 
         pin_nets: list[str] = []
         pin_by_role: dict[str, str] = {}
+        pin_by_num: dict[str, str] = {}
+        pin_names_upper: list[str] = []
         opamp_units: dict[str, dict[str, str]] = {}
 
         for p_idx, p in enumerate(pins, start=1):
             pnum = str(p.get("pinNumber") or p.get("number") or "").strip()
             pname = str(p.get("pinName") or p.get("name") or pnum).strip().upper()
+            pin_names_upper.append(pname)
             raw_net = str(p.get("net") or "").strip()
             if not raw_net:
                 # P0-5: Distinguish missing/empty net from explicit NC; never merge missing pins onto shared 'NC'
@@ -1292,6 +1489,8 @@ def topology_to_spice(
             else:
                 snet = _sanitize_node(raw_net)
             pin_nets.append(snet)
+            if pnum:
+                pin_by_num[pnum] = snet
             is_unconnected = snet == "NC" or snet.startswith("__missing_")
             if snet != "0" and not is_unconnected:
                 all_nets.add(snet)
@@ -1307,9 +1506,12 @@ def topology_to_spice(
             if pname in _OPAMP_VPOS_NAMES:
                 if not is_unconnected:
                     pin_by_role["vpos"] = snet
+                    opamp_supply_nets.add(snet)
             elif pname in _OPAMP_VNEG_NAMES:
                 if not is_unconnected:
                     pin_by_role["vneg"] = snet
+                    if snet != "0":
+                        opamp_supply_nets.add(snet)
                 if pname == "VSS":
                     pin_by_role["gnd"] = snet if not is_unconnected else "0"
             elif pname in ("GND", "0"):
@@ -1320,7 +1522,8 @@ def topology_to_spice(
             else:
                 op_role, unit_key = _classify_opamp_signal_pin(pname)
                 if op_role and not is_unconnected:
-                    opamp_units.setdefault(unit_key, {})[op_role] = snet
+                    eff_ukey = str(p.get("_unit_key") or unit_key or "")
+                    opamp_units.setdefault(eff_ukey, {})[op_role] = snet
                     if op_role not in pin_by_role:
                         pin_by_role[op_role] = snet
 
@@ -1381,25 +1584,90 @@ def topology_to_spice(
                 return f"unconn_{_sanitize_node(des)}_p{idx_p}"
             return n
 
-        if kind in ("R", "C", "L"):
+        if kind == "F":
+            if len(pin_nets) < 2:
+                topology_errors.append(f"保险丝 `{des}` ({prim_id}) 引脚不足 2 个，无法构成完整支路")
+                continue
+            ref_f = f"R_{des}"
+            p0, p1 = _emit_pin(pin_nets[0], 1), _emit_pin(pin_nets[1], 2)
+            _register_spice_ref(comp_entry, des, ref_f)
+            spice_body.append(f"{ref_f} {p0} {p1} 50m")
+            resistor_edges.append((p0, p1, 0.05))
+            _bump_degree([p0, p1])
+            notes.append(f"保险丝 `{des}` ({raw_val or 'Fuse'}) 已建模为 50mΩ 导通等效电阻 `{ref_f}`")
+
+        elif kind in ("R", "C", "L"):
             if len(pin_nets) < 2:
                 topology_errors.append(f"无源器件 `{des}` ({prim_id}) 引脚不足 2 个，无法构成完整支路")
                 notes.append(f"跳过引脚不足 2 个的无源器件 {des}")
                 continue
             if any(pn.startswith("__missing_") or pn == "NC" for pn in pin_nets[:2]):
                 topology_errors.append(f"无源器件 `{des}` ({prim_id}) 存在缺失/悬空网络引脚，已阻断自动优化与回写")
-            ref_name = des
-            if des.upper().startswith("FB"):
-                # Ferrite bead modeled as small inductor (e.g. 1uH) if impedance specified in Ohm
-                ref_name = f"L_{des}"
-                val = "1u" if "ohm" in raw_val.lower() or "Ω" in raw_val else clean_eda_value(raw_val, kind="L")
-                notes.append(f"磁珠 `{des}` ({raw_val}) 已建模为等效电感 `{ref_name} = {val}`")
+            des_u = des.upper()
+            # 3-pin Potentiometer (RV/VR/POT): split into two 50% series resistors around wiper pin
+            if kind == "R" and des_u.startswith(("RV", "VR", "POT")) and len(pin_nets) >= 3:
+                val = clean_eda_value(raw_val, kind="R")
+                try:
+                    half_val = format_eng_value(parse_eng_value(val) * 0.5, sig_figs=4)
+                except ValueError:
+                    half_val = "5k"
+                p0, p1, p2 = _emit_pin(pin_nets[0], 1), _emit_pin(pin_nets[1], 2), _emit_pin(pin_nets[2], 3)
+                # Detect wiper if explicitly named (default pin 2 is wiper in standard 3-pin pots)
+                wiper_idx = 1
+                for wi, pn_nm in enumerate(pin_names_upper[:3]):
+                    if pn_nm in ("W", "WIPER", "CW", "TAP"):
+                        wiper_idx = wi
+                        break
+                others_p = [p for pi, p in enumerate((p0, p1, p2)) if pi != wiper_idx]
+                w_net = (p0, p1, p2)[wiper_idx]
+                ra, rb = f"R_{des}_a", f"R_{des}_b"
+                _register_spice_ref(comp_entry, des, ra)
+                spice_to_designator[rb] = des
+                component_map[rb] = comp_entry
+                spice_body.append(f"{ra} {others_p[0]} {w_net} {half_val}")
+                spice_body.append(f"{rb} {w_net} {others_p[1]} {half_val}")
+                try:
+                    hv_num = parse_eng_value(half_val)
+                    resistor_edges.append((others_p[0], w_net, hv_num))
+                    resistor_edges.append((w_net, others_p[1], hv_num))
+                except ValueError:
+                    pass
+                _bump_degree([others_p[0], w_net, others_p[1]])
+                notes.append(f"3 脚电位器 `{des}` ({val}) 已按 50% 中心抽头拆分为 `{ra}` + `{rb}` (各 {half_val})")
+            # Resistor Array (RN*, 4+ even pins): split into paired resistors
+            elif kind == "R" and des_u.startswith("RN") and len(pin_nets) >= 4 and len(pin_nets) % 2 == 0:
+                val = clean_eda_value(raw_val, kind="R")
+                n_pairs = len(pin_nets) // 2
+                for pair_i in range(n_pairs):
+                    pa = _emit_pin(pin_nets[2 * pair_i], 2 * pair_i + 1)
+                    pb = _emit_pin(pin_nets[2 * pair_i + 1], 2 * pair_i + 2)
+                    r_sub = f"R_{des}_{pair_i + 1}"
+                    if pair_i == 0:
+                        _register_spice_ref(comp_entry, des, r_sub)
+                    else:
+                        spice_to_designator[r_sub] = des
+                        component_map[r_sub] = comp_entry
+                    spice_body.append(f"{r_sub} {pa} {pb} {val}")
+                    _bump_degree([pa, pb])
+                notes.append(f"排阻 `{des}` ({len(pin_nets)} 脚) 已拆分为 {n_pairs} 个独立电阻 ({val})")
             else:
-                val = clean_eda_value(raw_val, kind=kind)
-            _register_spice_ref(comp_entry, des, ref_name)
-            p0, p1 = _emit_pin(pin_nets[0], 1), _emit_pin(pin_nets[1], 2)
-            spice_body.append(f"{ref_name} {p0} {p1} {val}")
-            _bump_degree([p0, p1])
+                ref_name = des
+                if des_u.startswith("FB"):
+                    # Ferrite bead modeled as small inductor (e.g. 1uH) if impedance specified in Ohm
+                    ref_name = f"L_{des}"
+                    val = "1u" if "ohm" in raw_val.lower() or "Ω" in raw_val else clean_eda_value(raw_val, kind="L")
+                    notes.append(f"磁珠 `{des}` ({raw_val}) 已建模为等效电感 `{ref_name} = {val}`")
+                else:
+                    val = clean_eda_value(raw_val, kind=kind)
+                _register_spice_ref(comp_entry, des, ref_name)
+                p0, p1 = _emit_pin(pin_nets[0], 1), _emit_pin(pin_nets[1], 2)
+                spice_body.append(f"{ref_name} {p0} {p1} {val}")
+                if kind == "R":
+                    try:
+                        resistor_edges.append((p0, p1, parse_eng_value(val)))
+                    except ValueError:
+                        pass
+                _bump_degree([p0, p1])
 
         elif kind in ("V", "I"):
             if len(pin_nets) < 2:
@@ -1428,13 +1696,35 @@ def topology_to_spice(
             if len(pin_nets) < 2:
                 continue
             ref_d = des if des.upper().startswith("D") else f"D_{des}"
-            n_a = pin_by_role.get("anode", pin_nets[0])
-            n_k = pin_by_role.get("cathode", pin_nets[1])
             default_d = "LED_RED" if des.upper().startswith("LED") else "1N4148"
             model_name = re.sub(r"\s+", "_", (raw_val or mpn or default_d).strip())
-            _register_spice_ref(comp_entry, des, ref_d)
-            spice_body.append(f"{ref_d} {n_a} {n_k} {model_name}")
-            _bump_degree([n_a, n_k])
+            dual_tag = (raw_val + " " + mpn).upper()
+            if len(pin_nets) == 3 and any(k in dual_tag for k in ("BAV99", "BAT54S", "BAT54C", "BAT54A", "BAV70", "BAW56")):
+                p1, p2, p3 = _emit_pin(pin_nets[0], 1), _emit_pin(pin_nets[1], 2), _emit_pin(pin_nets[2], 3)
+                d1_ref, d2_ref = f"{ref_d}_1", f"{ref_d}_2"
+                _register_spice_ref(comp_entry, des, d1_ref)
+                spice_to_designator[d2_ref] = des
+                component_map[d2_ref] = comp_entry
+                if any(k in dual_tag for k in ("BAT54C", "BAV70")):
+                    # Common cathode on pin 3
+                    spice_body.append(f"{d1_ref} {p1} {p3} {model_name}")
+                    spice_body.append(f"{d2_ref} {p2} {p3} {model_name}")
+                elif any(k in dual_tag for k in ("BAT54A", "BAW56")):
+                    # Common anode on pin 3
+                    spice_body.append(f"{d1_ref} {p3} {p1} {model_name}")
+                    spice_body.append(f"{d2_ref} {p3} {p2} {model_name}")
+                else:
+                    # Series dual diode (BAV99 / BAT54S): pin1(A1)->pin3(mid)->pin2(K2)
+                    spice_body.append(f"{d1_ref} {p1} {p3} {model_name}")
+                    spice_body.append(f"{d2_ref} {p3} {p2} {model_name}")
+                _bump_degree([p1, p2, p3])
+                notes.append(f"3 脚双二极管 `{des}` ({model_name}) 已自动拆分为 `{d1_ref}` 与 `{d2_ref}`")
+            else:
+                n_a = pin_by_role.get("anode", pin_nets[0])
+                n_k = pin_by_role.get("cathode", pin_nets[1])
+                _register_spice_ref(comp_entry, des, ref_d)
+                spice_body.append(f"{ref_d} {n_a} {n_k} {model_name}")
+                _bump_degree([n_a, n_k])
 
         elif kind == "Q":
             if len(pin_nets) < 3:
@@ -1452,6 +1742,17 @@ def topology_to_spice(
             if len(pin_nets) < 3:
                 continue
             ref_m = des if des.upper().startswith("M") else f"M_{des}"
+            # SOT-23 MOSFETs often carry numeric-only pin names 1/2/3 (standard JEDEC SOT-23: 1=G, 2=S, 3=D)
+            if not {"d", "g", "s"}.issubset(pin_by_role) and {"1", "2", "3"}.issubset(pin_by_num):
+                pkg_blob = (raw_val + " " + mpn + " " + str(comp.get("otherProperty") or "")).upper()
+                all_numeric_names = all(pn in ("1", "2", "3", "4", "") for pn in pin_names_upper[:3])
+                if all_numeric_names or any(k in pkg_blob for k in ("SOT-23", "SOT23", "2N7002", "AO340", "SI230", "BSS138", "IRLML")):
+                    pin_by_role.setdefault("g", pin_by_num["1"])
+                    pin_by_role.setdefault("s", pin_by_num["2"])
+                    pin_by_role.setdefault("d", pin_by_num["3"])
+                    notes.append(
+                        f"MOSFET `{des}` ({raw_val or mpn}) 引脚为纯数字 1/2/3，已按标准 SOT-23 引脚序 (1=G, 2=S, 3=D) 映射；如使用 TO-220 (1=G,2=D,3=S) 请核对引脚名"
+                    )
             nd = pin_by_role.get("d", pin_nets[0])
             ng = pin_by_role.get("g", pin_nets[1])
             ns = pin_by_role.get("s", pin_nets[2])
@@ -1465,7 +1766,7 @@ def topology_to_spice(
             ref_x = des if des.upper().startswith("X") else f"X{des}"
             model_name = re.sub(r"\s+", "_", (raw_val or mpn or "UNKNOWN_IC").strip())
 
-            # Collect complete Op-Amp units (supports both single-unit and multi-unit 1IN+/2IN+ symbols)
+            # Collect complete Op-Amp units (supports both single-unit and multi-unit 1IN+/2IN+ or merged U1A/U1B symbols)
             complete_units = [
                 (ukey, umap)
                 for ukey, umap in sorted(opamp_units.items(), key=lambda kv: kv[0])
@@ -1499,14 +1800,44 @@ def topology_to_spice(
                             f"运放 `{des}` 检测到正负电源轨 ({pin_by_role['vpos']}/{pin_by_role['vneg']})，但未定义 `{model_name}_5P`，已优雅降级为 3 脚模型 `{model_name}`"
                         )
 
+                merged_units_meta = comp.get("_merged_units") or []
+                if merged_units_meta:
+                    comp_entry["unit_primitive_ids"] = [m["primitiveId"] for m in merged_units_meta]
+                    notes.append(
+                        f"已归并多子件符号 `{des}`（共 {len(merged_units_meta)} 个子单元），共享供电轨并分配唯一 SPICE 实例名"
+                    )
+
                 for u_idx, (ukey, umap) in enumerate(complete_units):
                     inst_ref = ref_x if len(complete_units) == 1 else f"{ref_x}_{ukey or (u_idx + 1)}"
+                    unit_entry = comp_entry
+                    if u_idx < len(merged_units_meta):
+                        um = merged_units_meta[u_idx]
+                        unit_entry = dict(comp_entry)
+                        unit_entry["primitiveId"] = um["primitiveId"]
+                        unit_entry["designator"] = um["designator"]
+                        unit_entry["spice_ref"] = inst_ref
+                        if um["designator"] != des:
+                            component_map[um["designator"]] = unit_entry
                     if u_idx == 0:
                         _register_spice_ref(comp_entry, des, inst_ref)
+                        if unit_entry is not comp_entry:
+                            component_map[inst_ref] = unit_entry
+                            spice_to_designator[inst_ref] = unit_entry["designator"]
                     else:
-                        spice_to_designator[inst_ref] = des
-                        component_map[inst_ref] = comp_entry
+                        spice_to_designator[inst_ref] = unit_entry["designator"]
+                        component_map[inst_ref] = unit_entry
                     if model_5p:
+                        if pin_by_role["vneg"] == "0":
+                            single_supply_opamps.append(
+                                {
+                                    "ref": inst_ref,
+                                    "model": model_5p,
+                                    "inp": umap["inp"],
+                                    "inn": umap["inn"],
+                                    "out": umap["out"],
+                                    "vpos": pin_by_role["vpos"],
+                                }
+                            )
                         ordered_5p = _format_5p_pin_order(
                             ports_5p,
                             umap["inp"],
@@ -1526,11 +1857,13 @@ def topology_to_spice(
                 spice_body.append(f"{ref_x} {pin_by_role['in']} {gnd_n} {pin_by_role['out']} {model_name}")
                 _bump_degree([pin_by_role["in"], gnd_n, pin_by_role["out"]])
             else:
-                usable = [n for n in pin_nets if n != "NC"][:3]
+                usable = [n for n in pin_nets if n != "NC" and not n.startswith("__missing_")][:3]
                 if len(usable) >= 3:
                     _register_spice_ref(comp_entry, des, ref_x)
                     spice_body.append(f"{ref_x} {' '.join(usable)} {model_name}")
                     _bump_degree(usable)
+                else:
+                    notes.append(f"警告：器件 `{des}` ({raw_val or mpn}) 可用引脚不足 3 个且无法识别为标准无源器件，已跳过")
 
     # Leverage boundary_ports from slice_subcircuit_topology when picking input/output nodes
     boundary_ports = topology.get("boundary_ports") or []
@@ -1550,13 +1883,23 @@ def topology_to_spice(
         if isinstance(bp, dict) and bp.get("net")
     ]
 
-    # Detect input and output nodes
+    def _is_likely_power_sanitized(net: str) -> bool:
+        return (
+            net in power_rails
+            or net in opamp_supply_nets
+            or bool(_LIKELY_POWER_SANITIZED_RE.match(net))
+        )
+
+    # Detect input and output nodes (NEVER pick a power rail or op-amp supply pin as AC/Tran input!)
     def _pick_net(override: str | None, preferred: list[str], exclude: set[str]) -> str:
         if override:
             return _sanitize_node(override)
         for cand in preferred:
-            if cand in all_nets and cand not in exclude:
+            if cand in all_nets and cand not in exclude and not _is_likely_power_sanitized(cand):
                 return cand
+        for net in sorted(all_nets):
+            if net not in exclude and not _is_likely_power_sanitized(net):
+                return net
         for net in sorted(all_nets):
             if net not in exclude and net not in power_rails:
                 return net
@@ -1569,7 +1912,7 @@ def topology_to_spice(
     )
     detected_in = _pick_net(
         input_net or topology.get("input_node"),
-        ["vin", "in", "sig_in", "sw", "v_in"] + bp_in_cands + bp_any_cands,
+        ["vin", "in", "sig", "sig_in", "sw", "v_in"] + bp_in_cands + bp_any_cands,
         {detected_out},
     )
 
@@ -1589,8 +1932,21 @@ def topology_to_spice(
             notes.append(f"已为隔离边界端口 `{bp_net}` 添加 1MΩ 高阻观测端接 `Rport_{bp_net}`")
 
     # Auto-inject DC supply voltage sources for detected power rails (if not already driven!)
+    # Avoid shorting out a series fuse/bead by skipping downstream fused rails connected directly
+    # through a low-ohm fuse (<= 0.5 ohm) to an upstream rail of the same nominal voltage.
+    fused_downstream: set[str] = set()
+    for ra, rb, rval in resistor_edges:
+        if rval <= 0.5 and ra in power_rails and rb in power_rails and abs(power_rails[ra] - power_rails[rb]) < 1e-6:
+            # Prefer keeping the shorter/base rail name as upstream supply source
+            if len(rb) > len(ra):
+                fused_downstream.add(rb)
+            elif len(ra) > len(rb):
+                fused_downstream.add(ra)
+
     injected_rails: list[str] = []
     for rail_net, volts in power_rails.items():
+        if rail_net in fused_downstream:
+            continue
         if rail_net not in driven_nets and rail_net not in (detected_in, detected_out, "0"):
             vname = f"Vpwr_{rail_net}"
             spice_body.insert(0, f"{vname} {rail_net} 0 DC {volts:g}")
@@ -1603,9 +1959,60 @@ def topology_to_spice(
     if not has_excitation_source:
         if analysis_mode == "ac":
             if has_single_supply_opamp:
-                spice_body.insert(0, f"Vin {detected_in} 0 DC 0.15 AC 1")
+                # Compute adaptive DC operating point bias so high-gain single-supply op-amps
+                # stay centered inside their linear region instead of saturating the upper rail!
+                v_bias = 0.15
+                bias_reason = "0.15V 默认偏置"
+                # Check if detected_in already has an external resistive bias divider from a power rail
+                r_to_rail: list[tuple[float, float]] = []
+                r_to_gnd: list[float] = []
+                for ra, rb, rval in resistor_edges:
+                    if rval <= 0:
+                        continue
+                    if ra == detected_in and rb in power_rails:
+                        r_to_rail.append((rval, power_rails[rb]))
+                    elif rb == detected_in and ra in power_rails:
+                        r_to_rail.append((rval, power_rails[ra]))
+                    elif (ra == detected_in and rb == "0") or (rb == detected_in and ra == "0"):
+                        r_to_gnd.append(rval)
+                if r_to_rail and r_to_gnd:
+                    r_hi, v_rail = r_to_rail[0]
+                    r_lo = r_to_gnd[0]
+                    v_bias = round(v_rail * r_lo / (r_hi + r_lo), 4)
+                    bias_reason = f"沿用外部分压虚地偏置 {v_bias:g}V"
+                else:
+                    # Estimate closed-loop DC gain across single-supply op-amp stages
+                    max_est_gain = 1.0
+                    min_v_avail = 3.5
+                    for oa in single_supply_opamps:
+                        vcc_v = float(power_rails.get(oa["vpos"], 5.0))
+                        v_hi_headroom = 0.1 if "LMV" in oa["model"].upper() else 1.5
+                        v_avail = max(0.8, vcc_v - v_hi_headroom)
+                        min_v_avail = min(min_v_avail, v_avail)
+                        if oa["inn"] == oa["out"]:
+                            stage_gain = 1.0
+                        else:
+                            rf_vals = [
+                                rv for (ra, rb, rv) in resistor_edges
+                                if {ra, rb} == {oa["out"], oa["inn"]} and rv > 0
+                            ]
+                            rg_vals = [
+                                rv for (ra, rb, rv) in resistor_edges
+                                if {ra, rb} == {oa["inn"], "0"} and rv > 0
+                            ]
+                            if rf_vals and rg_vals:
+                                stage_gain = 1.0 + (min(rf_vals) / min(rg_vals))
+                            else:
+                                stage_gain = 10.0
+                        max_est_gain = max(max_est_gain, stage_gain)
+                    # Aim Vout_dc near 45% of available linear headroom (plus ~2mV Vos compensation)
+                    v_target_out = 0.45 * min_v_avail
+                    v_bias = min(0.15, max(0.004, round((v_target_out / max_est_gain) + 0.002, 4)))
+                    bias_reason = f"按估算闭环增益 {max_est_gain:.1f}x 自适应计算 {v_bias:g}V 线性工作点偏置"
+
+                spice_body.insert(0, f"Vin {detected_in} 0 DC {v_bias:g} AC 1")
                 notes.append(
-                    f"检测到单电源 5 脚轨感知运放，已在节点 `{detected_in}` 自动注入带 0.15V 直流工作点偏置的交流激励 `Vin {detected_in} 0 DC 0.15 AC 1`（避开 0V 轨截止区）"
+                    f"检测到单电源 5 脚轨感知运放，已在节点 `{detected_in}` 自动注入交流激励 `Vin {detected_in} 0 DC {v_bias:g} AC 1`（{bias_reason}，避免 0V 截止或高增益顶轨饱和）"
                 )
             else:
                 spice_body.insert(0, f"Vin {detected_in} 0 AC 1")
@@ -1704,13 +2111,22 @@ def infer_goal_plan(
 ) -> dict[str, Any]:
     """Deterministically infer spec_bounds, tunable_params, and objectives from a 1-sentence goal + netlist.
 
-    P0-2 unified parser guarantees:
-    - Respects explicit ±% / ±dB / ±V tolerances (e.g. '截止频率 1 kHz ±5%', '增益 20 dB ±0.1 dB').
+    Analysis-scoped & unified parser guarantees:
+    - Respects explicit ±% / ±dB / ±V tolerances and explicit numeric ranges.
     - Respects one-sided bounds (e.g. '带宽不低于 100 kHz' -> {'min': 100000.0} only).
-    - Extracts bare output voltage alongside ripple (e.g. '输出 3.3 V，纹波 ≤20 mV').
-    - Reports explicit_metrics, default_assumptions, and unrecognized_clauses transparently.
+    - Isolates AC-only vs Tran-only metrics so AC circuits never hallucinate transient voltage specs
+      (e.g. '5V 单电源' is never misparsed as v_steady_mean_v).
+    - Supports center_freq_hz, bandwidth_hz, notch_freq_hz, phase_margin_deg, thd_pct,
+      undershoot_pct, and settling_time_us in addition to core metrics.
+    - Reports explicit_metrics, default_assumptions, unrecognized_clauses, and needs_user_confirmation.
     """
     text = goal or ""
+    summary = parse_netlist(netlist)
+    has_ac = any(a.lower().startswith(".ac") for a in summary.analyses)
+    has_tran = any(a.lower().startswith(".tran") for a in summary.analyses)
+    is_pure_ac = has_ac and not has_tran
+    is_pure_tran = has_tran and not has_ac
+
     spec_bounds: dict[str, dict[str, float]] = {}
     objectives: dict[str, dict[str, float]] = {}
     explicit_metrics: list[str] = []
@@ -1718,137 +2134,218 @@ def infer_goal_plan(
     notes: list[str] = []
     matched_spans: list[tuple[int, int]] = []
 
-    # 1. Parse cutoff / bandwidth target or one-sided bound (with optional explicit ±X% tolerance!)
-    m_fc = re.search(
-        r"(?:截止频率|f_?-?3db|带宽|fc)([^\d]{0,18})(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)"
-        r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*%)?",
-        text,
-        re.IGNORECASE,
-    )
-    if m_fc:
-        matched_spans.append(m_fc.span())
-        op_kind = _detect_comparator(m_fc.group(1))
-        fc = _parse_freq_hz(m_fc.group(2), m_fc.group(3))
-        tol_pct_s = m_fc.group(4)
-        explicit_metrics.append("f_3db_hz")
-        if op_kind == "min":
-            spec_bounds["f_3db_hz"] = {"min": round(fc, 2)}
-            objectives["f_3db_hz"] = {"min": round(fc, 2), "weight": 2.5}
-            notes.append(f"推导单边带宽/截止频率下限 f_-3dB >= {fc:g} Hz")
-        elif op_kind == "max":
-            spec_bounds["f_3db_hz"] = {"max": round(fc, 2)}
-            objectives["f_3db_hz"] = {"max": round(fc, 2), "weight": 2.5}
-            notes.append(f"推导单边截止频率上限 f_-3dB <= {fc:g} Hz")
-        else:
-            # Check for explicit frequency range right after target (e.g. "950Hz~1050Hz" or "950~1050 Hz")
-            tail_fc = text[m_fc.end() : m_fc.end() + 36]
-            m_fc_rng = re.search(
-                r"(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)?\s*[~～\-–至]\s*(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)",
-                tail_fc,
-                re.IGNORECASE,
-            )
-            if m_fc_rng and not tol_pct_s:
-                matched_spans.append((m_fc.end() + m_fc_rng.start(), m_fc.end() + m_fc_rng.end()))
-                u2 = m_fc_rng.group(4)
-                u1 = m_fc_rng.group(2) or u2
-                f_lo = _parse_freq_hz(m_fc_rng.group(1), u1)
-                f_hi = _parse_freq_hz(m_fc_rng.group(3), u2)
-                if f_hi > f_lo:
-                    spec_bounds["f_3db_hz"] = {"min": round(f_lo, 2), "max": round(f_hi, 2)}
-                    objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
-                    notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz（显式范围 {f_lo:g}~{f_hi:g} Hz）")
-                else:
-                    spec_bounds["f_3db_hz"] = {"min": round(fc * 0.92, 2), "max": round(fc * 1.08, 2)}
-                    objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
-            else:
-                tol_frac = (float(tol_pct_s) / 100.0) if tol_pct_s else 0.08
-                if not tol_pct_s:
-                    default_assumptions.append(f"截止频率未注明容差，默认按 ±8%（{round(fc*0.92,2)}~{round(fc*1.08,2)} Hz）验收")
-                spec_bounds["f_3db_hz"] = {"min": round(fc * (1.0 - tol_frac), 2), "max": round(fc * (1.0 + tol_frac), 2)}
-                objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
-                notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz (±{tol_frac*100:g}% 规格窗口)")
+    is_bandpass_ctx = bool(re.search(r"带通|bandpass|中心频率", text, re.IGNORECASE))
 
-    # 2. Parse peaking / Butterworth flatness BEFORE standalone signed dB fallback
-    m_pk = re.search(r"(?:谐振峰|peaking)([^\d]{0,12})(\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
-    if m_pk:
-        matched_spans.append(m_pk.span())
-        pk = float(m_pk.group(2))
-        explicit_metrics.append("peaking_db")
-        spec_bounds["peaking_db"] = {"max": pk}
-        objectives["peaking_db"] = {"max": pk, "weight": 2.0}
-        notes.append(f"推导通带谐振峰上限 <= {pk} dB")
-    elif "巴特沃斯" in text or "butterworth" in text.lower():
-        explicit_metrics.append("peaking_db")
-        spec_bounds["peaking_db"] = {"max": 0.4}
-        objectives["peaking_db"] = {"max": 0.3, "weight": 2.0}
-        default_assumptions.append("检测到巴特沃斯需求，默认按谐振峰 <= 0.4 dB 验收")
-        notes.append("检测到巴特沃斯需求：谐振峰 <= 0.4 dB")
-
-    # 3. Parse signed gain target / one-sided bound in dB (with optional explicit ±X dB tolerance!)
-    m_db = re.search(
-        r"(?:直流增益|增益|gain|衰减)([^\d+-]{0,14})([+-]?\d+(?:\.\d+)?)\s*dB"
-        r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*dB)?",
-        text,
-        re.IGNORECASE,
-    )
-    op_db_str = ""
-    tol_db_s: str | None = None
-    if m_db:
-        matched_spans.append(m_db.span())
-        op_db_str = m_db.group(1)
-        g_db_val = float(m_db.group(2))
-        tol_db_s = m_db.group(3)
-    else:
-        g_db_val = None  # type: ignore[assignment]
-        for cand in re.finditer(
-            r"(?<![A-Za-z0-9_])([+-]\d+(?:\.\d+)?)\s*dB(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*dB)?",
+    # 1a. Parse bandpass center frequency (中心频率 / f0) and notch frequency (陷波频率)
+    if not is_pure_tran:
+        m_cf = re.search(
+            r"(?:中心频率|center[_\s]*freq|谐振频率|f0)([^\d]{0,16})(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)"
+            r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*%)?",
             text,
             re.IGNORECASE,
-        ):
-            if m_pk and m_pk.start() <= cand.start() <= m_pk.end():
-                continue
-            prefix_ctx = text[max(0, cand.start() - 8) : cand.start()].lower()
-            suffix_ctx = text[cand.end() : cand.end() + 8].lower()
-            if "f" in prefix_ctx[-2:] or "截止" in prefix_ctx or "截止" in suffix_ctx:
-                continue
-            matched_spans.append(cand.span())
-            g_db_val = float(cand.group(1))
-            tol_db_s = cand.group(2)
-            break
+        )
+        if m_cf:
+            matched_spans.append(m_cf.span())
+            cf = _parse_freq_hz(m_cf.group(2), m_cf.group(3))
+            tol_frac = (float(m_cf.group(4)) / 100.0) if m_cf.group(4) else 0.08
+            if not m_cf.group(4):
+                default_assumptions.append(f"中心频率未注明容差，默认按 ±8%（{round(cf*0.92,2)}~{round(cf*1.08,2)} Hz）验收")
+            explicit_metrics.append("center_freq_hz")
+            spec_bounds["center_freq_hz"] = {"min": round(cf * (1.0 - tol_frac), 2), "max": round(cf * (1.0 + tol_frac), 2)}
+            objectives["center_freq_hz"] = {"target": cf, "weight": 2.5}
+            notes.append(f"推导带通中心频率目标 center_freq_hz = {cf:g} Hz (±{tol_frac*100:g}%)")
 
-    if g_db_val is not None:
-        explicit_metrics.append("dc_gain_db")
-        op_kind_g = _detect_comparator(op_db_str)
-        if op_kind_g == "min" and not tol_db_s:
-            spec_bounds["dc_gain_db"] = {"min": round(g_db_val, 3)}
-            objectives["dc_gain_db"] = {"min": round(g_db_val, 3), "weight": 3.0}
-            notes.append(f"推导单边增益下限 >= {g_db_val:g} dB")
-        elif op_kind_g == "max" and not tol_db_s:
-            spec_bounds["dc_gain_db"] = {"max": round(g_db_val, 3)}
-            objectives["dc_gain_db"] = {"max": round(g_db_val, 3), "weight": 3.0}
-            notes.append(f"推导单边增益上限 <= {g_db_val:g} dB")
-        else:
-            tail_db = text[m_db.end() : m_db.end() + 28] if m_db else ""
-            m_db_rng = re.search(
-                r"([+-]?\d+(?:\.\d+)?)\s*(?:dB)?\s*[~～\-–至]\s*([+-]?\d+(?:\.\d+)?)\s*dB",
-                tail_db,
+        m_nf = re.search(
+            r"(?:陷波频率|阻带中心|notch[_\s]*freq)([^\d]{0,16})(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)"
+            r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*%)?",
+            text,
+            re.IGNORECASE,
+        )
+        if m_nf:
+            matched_spans.append(m_nf.span())
+            nf = _parse_freq_hz(m_nf.group(2), m_nf.group(3))
+            tol_frac = (float(m_nf.group(4)) / 100.0) if m_nf.group(4) else 0.05
+            explicit_metrics.append("notch_freq_hz")
+            spec_bounds["notch_freq_hz"] = {"min": round(nf * (1.0 - tol_frac), 2), "max": round(nf * (1.0 + tol_frac), 2)}
+            objectives["notch_freq_hz"] = {"target": nf, "weight": 2.5}
+            notes.append(f"推导陷波频率目标 notch_freq_hz = {nf:g} Hz (±{tol_frac*100:g}%)")
+
+        # 1b. If bandpass context, bind '带宽' to bandwidth_hz instead of f_3db_hz
+        if is_bandpass_ctx:
+            m_bw = re.search(
+                r"(?:通带宽度|带宽|bandwidth|bw)([^\d]{0,16})(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)"
+                r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*%)?",
+                text,
                 re.IGNORECASE,
             )
-            if m_db and m_db_rng and not tol_db_s:
-                matched_spans.append((m_db.end() + m_db_rng.start(), m_db.end() + m_db_rng.end()))
-                g_lo, g_hi = float(m_db_rng.group(1)), float(m_db_rng.group(2))
-                spec_bounds["dc_gain_db"] = {"min": round(min(g_lo, g_hi), 3), "max": round(max(g_lo, g_hi), 3)}
-                objectives["dc_gain_db"] = {"target": g_db_val, "weight": 3.0}
-                notes.append(f"推导目标直流增益 = {g_db_val:g} dB（显式范围 {g_lo:g}~{g_hi:g} dB）")
-            else:
-                tol_db = float(tol_db_s) if tol_db_s else 0.6
-                if not tol_db_s:
-                    default_assumptions.append(f"增益未注明容差，默认按 ±0.6 dB（{round(g_db_val-0.6,2)}~{round(g_db_val+0.6,2)} dB）验收")
-                spec_bounds["dc_gain_db"] = {"min": round(g_db_val - tol_db, 3), "max": round(g_db_val + tol_db, 3)}
-                objectives["dc_gain_db"] = {"target": g_db_val, "weight": 3.0}
-                notes.append(f"推导目标直流增益 = {g_db_val:g} dB (±{tol_db:g} dB)")
+            if m_bw:
+                matched_spans.append(m_bw.span())
+                op_bw = _detect_comparator(m_bw.group(1))
+                bw = _parse_freq_hz(m_bw.group(2), m_bw.group(3))
+                tol_bw_s = m_bw.group(4)
+                explicit_metrics.append("bandwidth_hz")
+                if op_bw == "min":
+                    spec_bounds["bandwidth_hz"] = {"min": round(bw, 2)}
+                    objectives["bandwidth_hz"] = {"min": round(bw, 2), "weight": 2.0}
+                elif op_bw == "max":
+                    spec_bounds["bandwidth_hz"] = {"max": round(bw, 2)}
+                    objectives["bandwidth_hz"] = {"max": round(bw, 2), "weight": 2.0}
+                else:
+                    tol_frac = (float(tol_bw_s) / 100.0) if tol_bw_s else 0.10
+                    if not tol_bw_s:
+                        default_assumptions.append(f"通带宽度未注明容差，默认按 ±10%（{round(bw*0.9,2)}~{round(bw*1.1,2)} Hz）验收")
+                    spec_bounds["bandwidth_hz"] = {"min": round(bw * (1.0 - tol_frac), 2), "max": round(bw * (1.0 + tol_frac), 2)}
+                    objectives["bandwidth_hz"] = {"target": bw, "weight": 2.0}
+                notes.append(f"推导带通宽度目标 bandwidth_hz = {bw:g} Hz")
 
-    # 4. Parse output ripple target (e.g. "纹波 < 30 mV", "纹波 ≤20 mV")
+        # 1c. Parse cutoff / bandwidth target or one-sided bound (with optional explicit ±X% tolerance!)
+        fc_kw = r"(?:截止频率|f_?-?3db|fc)" if is_bandpass_ctx else r"(?:截止频率|f_?-?3db|带宽|fc)"
+        m_fc = re.search(
+            fc_kw
+            + r"([^\d]{0,18})(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)"
+            + r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*%)?",
+            text,
+            re.IGNORECASE,
+        )
+        if m_fc:
+            matched_spans.append(m_fc.span())
+            op_kind = _detect_comparator(m_fc.group(1))
+            fc = _parse_freq_hz(m_fc.group(2), m_fc.group(3))
+            tol_pct_s = m_fc.group(4)
+            explicit_metrics.append("f_3db_hz")
+            if op_kind == "min":
+                spec_bounds["f_3db_hz"] = {"min": round(fc, 2)}
+                objectives["f_3db_hz"] = {"min": round(fc, 2), "weight": 2.5}
+                notes.append(f"推导单边带宽/截止频率下限 f_-3dB >= {fc:g} Hz")
+            elif op_kind == "max":
+                spec_bounds["f_3db_hz"] = {"max": round(fc, 2)}
+                objectives["f_3db_hz"] = {"max": round(fc, 2), "weight": 2.5}
+                notes.append(f"推导单边截止频率上限 f_-3dB <= {fc:g} Hz")
+            else:
+                tail_fc = text[m_fc.end() : m_fc.end() + 36]
+                m_fc_rng = re.search(
+                    r"(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)?\s*[~～\-–至]\s*(\d+(?:\.\d+)?)\s*(MHz|kHz|Hz)",
+                    tail_fc,
+                    re.IGNORECASE,
+                )
+                if m_fc_rng and not tol_pct_s:
+                    matched_spans.append((m_fc.end() + m_fc_rng.start(), m_fc.end() + m_fc_rng.end()))
+                    u2 = m_fc_rng.group(4)
+                    u1 = m_fc_rng.group(2) or u2
+                    f_lo = _parse_freq_hz(m_fc_rng.group(1), u1)
+                    f_hi = _parse_freq_hz(m_fc_rng.group(3), u2)
+                    if f_hi > f_lo:
+                        spec_bounds["f_3db_hz"] = {"min": round(f_lo, 2), "max": round(f_hi, 2)}
+                        objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
+                        notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz（显式范围 {f_lo:g}~{f_hi:g} Hz）")
+                    else:
+                        spec_bounds["f_3db_hz"] = {"min": round(fc * 0.92, 2), "max": round(fc * 1.08, 2)}
+                        objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
+                else:
+                    tol_frac = (float(tol_pct_s) / 100.0) if tol_pct_s else 0.08
+                    if not tol_pct_s:
+                        default_assumptions.append(f"截止频率未注明容差，默认按 ±8%（{round(fc*0.92,2)}~{round(fc*1.08,2)} Hz）验收")
+                    spec_bounds["f_3db_hz"] = {"min": round(fc * (1.0 - tol_frac), 2), "max": round(fc * (1.0 + tol_frac), 2)}
+                    objectives["f_3db_hz"] = {"target": fc, "weight": 2.5}
+                    notes.append(f"推导目标截止频率 f_-3dB = {fc:g} Hz (±{tol_frac*100:g}% 规格窗口)")
+
+        # 1d. Phase margin (相位裕度 >= X°)
+        m_pm = re.search(
+            r"(?:相位裕度|phase\s*margin|\bpm\b)([^\d]{0,14})(\d+(?:\.\d+)?)\s*(?:°|度|deg)?",
+            text,
+            re.IGNORECASE,
+        )
+        if m_pm:
+            matched_spans.append(m_pm.span())
+            pm = float(m_pm.group(2))
+            explicit_metrics.append("phase_margin_deg")
+            spec_bounds["phase_margin_deg"] = {"min": pm}
+            objectives["phase_margin_deg"] = {"min": pm, "weight": 2.5}
+            notes.append(f"推导相位裕度下限 phase_margin_deg >= {pm:g}°")
+
+        # 2. Parse peaking / Butterworth flatness BEFORE standalone signed dB fallback
+        m_pk = re.search(r"(?:谐振峰|peaking)([^\d]{0,12})(\d+(?:\.\d+)?)\s*dB", text, re.IGNORECASE)
+        if m_pk:
+            matched_spans.append(m_pk.span())
+            pk = float(m_pk.group(2))
+            explicit_metrics.append("peaking_db")
+            spec_bounds["peaking_db"] = {"max": pk}
+            objectives["peaking_db"] = {"max": pk, "weight": 2.0}
+            notes.append(f"推导通带谐振峰上限 <= {pk} dB")
+        elif "巴特沃斯" in text or "butterworth" in text.lower():
+            explicit_metrics.append("peaking_db")
+            spec_bounds["peaking_db"] = {"max": 0.4}
+            objectives["peaking_db"] = {"max": 0.3, "weight": 2.0}
+            default_assumptions.append("检测到巴特沃斯需求，默认按谐振峰 <= 0.4 dB 验收")
+            notes.append("检测到巴特沃斯需求：谐振峰 <= 0.4 dB")
+
+        # 3. Parse signed gain target / one-sided bound in dB (with optional explicit ±X dB tolerance!)
+        m_db = re.search(
+            r"(?:直流增益|增益|gain|衰减)([^\d+-]{0,14})([+-]?\d+(?:\.\d+)?)\s*dB"
+            r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*dB)?",
+            text,
+            re.IGNORECASE,
+        )
+        op_db_str = ""
+        tol_db_s: str | None = None
+        if m_db:
+            matched_spans.append(m_db.span())
+            op_db_str = m_db.group(1)
+            g_db_val = float(m_db.group(2))
+            tol_db_s = m_db.group(3)
+        else:
+            g_db_val = None  # type: ignore[assignment]
+            for cand in re.finditer(
+                r"(?<![A-Za-z0-9_])([+-]\d+(?:\.\d+)?)\s*dB(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*dB)?",
+                text,
+                re.IGNORECASE,
+            ):
+                if m_pk and m_pk.start() <= cand.start() <= m_pk.end():
+                    continue
+                prefix_ctx = text[max(0, cand.start() - 8) : cand.start()].lower()
+                suffix_ctx = text[cand.end() : cand.end() + 8].lower()
+                if "f" in prefix_ctx[-2:] or "截止" in prefix_ctx or "截止" in suffix_ctx:
+                    continue
+                matched_spans.append(cand.span())
+                g_db_val = float(cand.group(1))
+                tol_db_s = cand.group(2)
+                break
+
+        if g_db_val is not None:
+            explicit_metrics.append("dc_gain_db")
+            op_kind_g = _detect_comparator(op_db_str)
+            if op_kind_g == "min" and not tol_db_s:
+                spec_bounds["dc_gain_db"] = {"min": round(g_db_val, 3)}
+                objectives["dc_gain_db"] = {"min": round(g_db_val, 3), "weight": 3.0}
+                notes.append(f"推导单边增益下限 >= {g_db_val:g} dB")
+            elif op_kind_g == "max" and not tol_db_s:
+                spec_bounds["dc_gain_db"] = {"max": round(g_db_val, 3)}
+                objectives["dc_gain_db"] = {"max": round(g_db_val, 3), "weight": 3.0}
+                notes.append(f"推导单边增益上限 <= {g_db_val:g} dB")
+            else:
+                tail_db = text[m_db.end() : m_db.end() + 28] if m_db else ""
+                m_db_rng = re.search(
+                    r"([+-]?\d+(?:\.\d+)?)\s*(?:dB)?\s*[~～\-–至]\s*([+-]?\d+(?:\.\d+)?)\s*dB",
+                    tail_db,
+                    re.IGNORECASE,
+                )
+                if m_db and m_db_rng and not tol_db_s:
+                    matched_spans.append((m_db.end() + m_db_rng.start(), m_db.end() + m_db_rng.end()))
+                    g_lo, g_hi = float(m_db_rng.group(1)), float(m_db_rng.group(2))
+                    spec_bounds["dc_gain_db"] = {"min": round(min(g_lo, g_hi), 3), "max": round(max(g_lo, g_hi), 3)}
+                    objectives["dc_gain_db"] = {"target": g_db_val, "weight": 3.0}
+                    notes.append(f"推导目标直流增益 = {g_db_val:g} dB（显式范围 {g_lo:g}~{g_hi:g} dB）")
+                else:
+                    tol_db = float(tol_db_s) if tol_db_s else 0.6
+                    if not tol_db_s:
+                        default_assumptions.append(f"增益未注明容差，默认按 ±0.6 dB（{round(g_db_val-0.6,2)}~{round(g_db_val+0.6,2)} dB）验收")
+                    spec_bounds["dc_gain_db"] = {"min": round(g_db_val - tol_db, 3), "max": round(g_db_val + tol_db, 3)}
+                    objectives["dc_gain_db"] = {"target": g_db_val, "weight": 3.0}
+                    notes.append(f"推导目标直流增益 = {g_db_val:g} dB (±{tol_db:g} dB)")
+
+    # 4..6 Transient / waveform metrics (always parse explicit ripple/overshoot/undershoot/THD/settling;
+    # guard ambiguous '输出 ... V' against supply-rail context like '输出在 5V 单电源下工作' on AC circuits!)
+    # 4. Output ripple target (e.g. "纹波 < 30 mV", "纹波 ≤20 mV")
     m_rip = re.search(r"(?:纹波|ripple)[^\d]{0,14}(\d+(?:\.\d+)?)\s*(mV|V)", text, re.IGNORECASE)
     if m_rip:
         matched_spans.append(m_rip.span())
@@ -1858,34 +2355,42 @@ def infer_goal_plan(
         objectives["ripple_mv"] = {"max": round(rip_mv * 0.85, 2), "weight": 3.0}
         notes.append(f"推导输出纹波上限 <= {rip_mv:g} mV")
 
-    # 5. Parse steady output voltage (e.g. "稳态电压 5V", "输出 3.3 V", "12V转5V", optional ±% / ±V)
-    m_vout = re.search(
-        r"(?:稳态(?:输出)?电压|输出电压|输出|转)([^\d]{0,10})(\d+(?:\.\d+)?)\s*V(?![a-zA-Z])"
-        r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*(%|mV|V))?",
-        text,
-        re.IGNORECASE,
+    # 5. Steady output voltage (exclude supply descriptions like '输出在 5V 单电源下工作' / '5V 供电')
+    has_tran_hint_in_text = bool(
+        re.search(r"(?:纹波|ripple|稳态|buck|boost|ldo|稳压|转\s*\d|过冲|下冲)", text, re.IGNORECASE)
     )
-    if m_vout:
-        matched_spans.append(m_vout.span())
-        v_tgt = float(m_vout.group(2))
-        tol_v_num = m_vout.group(3)
-        tol_v_unit = (m_vout.group(4) or "").lower()
-        explicit_metrics.append("v_steady_mean_v")
-        if tol_v_num:
-            if tol_v_unit == "%":
-                dv = v_tgt * (float(tol_v_num) / 100.0)
-            elif tol_v_unit == "mv":
-                dv = float(tol_v_num) / 1000.0
+    if (not is_pure_ac) or has_tran_hint_in_text or not explicit_metrics:
+        for m_vout in re.finditer(
+            r"(?:稳态(?:输出)?电压|输出电压|输出|转)([^\d]{0,10})(\d+(?:\.\d+)?)\s*V(?![a-zA-Z])"
+            r"(?:\s*(?:±|\+/-)\s*(\d+(?:\.\d+)?)\s*(%|mV|V))?",
+            text,
+            re.IGNORECASE,
+        ):
+            mid_ctx = m_vout.group(1) or ""
+            after_ctx = text[m_vout.end() : m_vout.end() + 12]
+            if "在" in mid_ctx or re.match(r"^\s*(?:单电源|双电源|电源|供电|输入|母线|轨|下工作)", after_ctx):
+                continue
+            matched_spans.append(m_vout.span())
+            v_tgt = float(m_vout.group(2))
+            tol_v_num = m_vout.group(3)
+            tol_v_unit = (m_vout.group(4) or "").lower()
+            explicit_metrics.append("v_steady_mean_v")
+            if tol_v_num:
+                if tol_v_unit == "%":
+                    dv = v_tgt * (float(tol_v_num) / 100.0)
+                elif tol_v_unit == "mv":
+                    dv = float(tol_v_num) / 1000.0
+                else:
+                    dv = float(tol_v_num)
             else:
-                dv = float(tol_v_num)
-        else:
-            dv = v_tgt * 0.05
-            default_assumptions.append(f"输出电压未注明容差，默认按 ±5%（{round(v_tgt-dv,3)}~{round(v_tgt+dv,3)} V）验收")
-        spec_bounds["v_steady_mean_v"] = {"min": round(v_tgt - dv, 3), "max": round(v_tgt + dv, 3)}
-        objectives["v_steady_mean_v"] = {"target": v_tgt, "weight": 1.5}
-        notes.append(f"推导稳态电压目标 = {v_tgt:g} V (±{round(dv, 3):g} V)")
+                dv = v_tgt * 0.05
+                default_assumptions.append(f"输出电压未注明容差，默认按 ±5%（{round(v_tgt-dv,3)}~{round(v_tgt+dv,3)} V）验收")
+            spec_bounds["v_steady_mean_v"] = {"min": round(v_tgt - dv, 3), "max": round(v_tgt + dv, 3)}
+            objectives["v_steady_mean_v"] = {"target": v_tgt, "weight": 1.5}
+            notes.append(f"推导稳态电压目标 = {v_tgt:g} V (±{round(dv, 3):g} V)")
+            break
 
-    # 6. Parse overshoot limit (e.g. "过冲 < 10%")
+    # 6a. Overshoot limit
     m_ov = re.search(r"(?:过冲|overshoot)[^\d]{0,10}(\d+(?:\.\d+)?)\s*%", text, re.IGNORECASE)
     if m_ov:
         matched_spans.append(m_ov.span())
@@ -1894,6 +2399,42 @@ def infer_goal_plan(
         spec_bounds["overshoot_pct"] = {"max": ov}
         objectives["overshoot_pct"] = {"max": ov, "weight": 2.0}
         notes.append(f"推导过冲上限 <= {ov:g}%")
+
+    # 6b. Undershoot limit
+    m_un = re.search(r"(?:下冲|undershoot)[^\d]{0,10}(\d+(?:\.\d+)?)\s*%", text, re.IGNORECASE)
+    if m_un:
+        matched_spans.append(m_un.span())
+        un = float(m_un.group(1))
+        explicit_metrics.append("undershoot_pct")
+        spec_bounds["undershoot_pct"] = {"max": un}
+        objectives["undershoot_pct"] = {"max": un, "weight": 2.0}
+        notes.append(f"推导下冲上限 <= {un:g}%")
+
+    # 6c. Total Harmonic Distortion (THD) limit
+    m_thd = re.search(r"(?:总谐波失真|谐波失真|\bTHD\b)[^\d]{0,12}(\d+(?:\.\d+)?)\s*%", text, re.IGNORECASE)
+    if m_thd:
+        matched_spans.append(m_thd.span())
+        thd_max = float(m_thd.group(1))
+        explicit_metrics.append("thd_pct")
+        spec_bounds["thd_pct"] = {"max": thd_max}
+        objectives["thd_pct"] = {"max": thd_max, "weight": 2.5}
+        notes.append(f"推导总谐波失真上限 thd_pct <= {thd_max:g}%")
+
+    # 6d. Settling time limit
+    m_st = re.search(
+        r"(?:建立时间|稳定时间|settling(?:\s*time)?)[^\d]{0,12}(\d+(?:\.\d+)?)\s*(ms|us|µs|μs|ns|s)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_st:
+        matched_spans.append(m_st.span())
+        st_val = float(m_st.group(1))
+        st_u = m_st.group(2).lower().replace("µ", "u").replace("μ", "u")
+        st_us = st_val * {"s": 1e6, "ms": 1e3, "us": 1.0, "ns": 1e-3}.get(st_u, 1.0)
+        explicit_metrics.append("settling_time_us")
+        spec_bounds["settling_time_us"] = {"max": round(st_us, 3)}
+        objectives["settling_time_us"] = {"max": round(st_us, 3), "weight": 2.0}
+        notes.append(f"推导建立时间上限 settling_time_us <= {st_us:g} us")
 
     # Detect clauses with numbers/units that were NOT matched by any rule (transparency for user!)
     unrecognized_clauses: list[str] = []
@@ -1906,11 +2447,16 @@ def infer_goal_plan(
             pos = c_end
             covered = any(not (c_end <= s0 or idx >= s1) for s0, s1 in matched_spans)
             is_builtin_temp_clause = bool(re.search(r"温度.*°C|-?\d+\s*°C\s*[~～\-–至]\s*\d+\s*°C", c_strip, re.IGNORECASE))
-            if not covered and not is_builtin_temp_clause and re.search(r"\d+\s*(?:Hz|kHz|MHz|dB|mV|V|mA|A|%|Ω|ohm|°C)", c_strip, re.IGNORECASE):
+            is_supply_desc_clause = bool(re.search(r"\d+(?:\.\d+)?\s*V\s*(?:单电源|双电源|电源|供电)", c_strip, re.IGNORECASE))
+            if (
+                not covered
+                and not is_builtin_temp_clause
+                and not is_supply_desc_clause
+                and re.search(r"\d+\s*(?:Hz|kHz|MHz|dB|mV|V|mA|A|%|Ω|ohm|°C|ms|us|ns)", c_strip, re.IGNORECASE)
+            ):
                 unrecognized_clauses.append(c_strip)
 
     # 7. Auto-select tunable passive R/C/L components from netlist (excluding parasitic/load parts by default)
-    summary = parse_netlist(netlist)
     excluded = {"RLOAD", "RL", "R_LOAD", "RDCR", "RESR", "RBLEED"}
     tunable_params: list[dict[str, str]] = []
     for comp in summary.components:
@@ -1930,10 +2476,15 @@ def infer_goal_plan(
         if len(tunable_params) >= 4:
             break
 
-    # Fallback objective if user typed a generic goal with no explicit numbers
+    # Only fall back to default objective when user gave a generic goal with NO unrecognized numeric clauses!
+    needs_user_confirmation = False
     if not objectives:
-        is_tran = any(a.lower().startswith(".tran") for a in summary.analyses)
-        if is_tran:
+        if unrecognized_clauses:
+            needs_user_confirmation = True
+            notes.append(
+                f"未能将条款 {unrecognized_clauses} 映射为当前仿真模式下的可测指标，请用户确认或补充规格约束（未静默套用无关默认目标）"
+            )
+        elif has_tran and not has_ac:
             objectives["ripple_mv"] = {"max": 30.0, "weight": 2.0}
             spec_bounds["ripple_mv"] = {"max": 30.0}
             default_assumptions.append("未检测到显式数值指标，默认按瞬态纹波 <= 30 mV 推导优化目标")
@@ -1953,6 +2504,7 @@ def infer_goal_plan(
         "explicit_metrics": list(dict.fromkeys(explicit_metrics)),
         "default_assumptions": default_assumptions,
         "unrecognized_clauses": unrecognized_clauses,
+        "needs_user_confirmation": needs_user_confirmation,
         "notes": notes,
     }
 

@@ -2,8 +2,77 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
+
+
+def _build_opamp_5p_subckt(
+    name: str,
+    *,
+    rin: str = "2meg",
+    aol: float = 1e5,
+    gbw_hz: float = 1e6,
+    sr_v_per_s: float = 5e5,
+    rout: float = 100.0,
+    vos_mv: float = 2.0,
+    iq_ma: float = 0.5,
+    v_hi: float = 1.5,
+    v_lo: float = 0.05,
+    rp_tc1: float = 2e-4,
+    cp_tc1: float = -1e-3,
+) -> str:
+    """Build a zero-windup, slew-rate-limited, rail-current-sourcing 5-pin Op-Amp SPICE subcircuit.
+
+    Key physics guarantees:
+    - Slew-rate-limited transconductance stage (Bgm with tanh current limit Imax = Cp * SR) drives
+      dominant pole Rp || Cp directly at node n2.
+    - Hard diode clamps (D_hi, D_lo) sit directly on pole node n2 to V(vcc)-v_hi and V(vee)+v_lo,
+      eliminating integrator windup so overdrive recovery occurs at true slew rate (~us).
+    - Output load current is sensed via Vsense and mirrored onto vcc/vee supply rails.
+    """
+    fp = max(1e-3, gbw_hz / max(aol, 10.0))
+    cp_f = 1e-9
+    rp_ohm = 1.0 / (2.0 * math.pi * fp * cp_f)
+    if rp_ohm > 100e6:
+        rp_ohm = 100e6
+        cp_f = 1.0 / (2.0 * math.pi * fp * rp_ohm)
+    gm = aol / rp_ohm
+    imax = max(cp_f * max(sr_v_per_s, 1e4), 50.0 * (30.0 / rp_ohm))
+    v_lin = max(imax / gm, 1e-6)
+    # Compensate clamping diode forward drop (N=0.05, IS=1e-12, RS=1) at Imax so output hits exact headroom
+    vd_clamp = 0.05 * 0.025864 * math.log(max(imax / 1e-12, 10.0)) + imax * 1.0
+    v_hi_eff = max(0.0, v_hi + vd_clamp)
+    v_lo_eff = max(0.0, v_lo + vd_clamp)
+
+    lines = [f".subckt {name} inp inn vcc vee out"]
+    if abs(vos_mv) > 1e-9:
+        lines.append(f"Vos inp inp_os DC {vos_mv:g}m")
+        inp_node = "inp_os"
+    else:
+        inp_node = "inp"
+    lines.extend(
+        [
+            f"Rin {inp_node} inn {rin}",
+            f"Iq vcc vee DC {iq_ma:g}m",
+            f"Bgm 0 n2 I = {imax:.6g} * tanh(V({inp_node}, inn) / {v_lin:.6g})",
+            f"Rp n2 0 {rp_ohm:.6g} tc1={rp_tc1:g}",
+            f"Cp n2 0 {cp_f:.6g} tc1={cp_tc1:g}",
+            f"B_hi v_hi 0 V = max(0.5*(V(vcc)+V(vee)), V(vcc) - {v_hi_eff:.5g})",
+            f"B_lo v_lo 0 V = min(0.5*(V(vcc)+V(vee)), V(vee) + {v_lo_eff:.5g})",
+            "D_hi n2 v_hi DCLAMP",
+            "D_lo v_lo n2 DCLAMP",
+            "Ebuf n3 0 n2 0 1",
+            f"Rout n3 out_int {rout:g}",
+            "Vsense out_int out DC 0",
+            "Rvee_s vee vee_i 1m",
+            "Bicc vcc 0 I = 0.5 * (I(Vsense) + sqrt(I(Vsense)*I(Vsense) + 1e-12))",
+            "Biee 0 vee_i I = 0.5 * (-I(Vsense) + sqrt(I(Vsense)*I(Vsense) + 1e-12))",
+            ".model DCLAMP D(IS=1e-12 N=0.05 RS=1)",
+            f".ends {name}",
+        ]
+    )
+    return "\n".join(lines)
 
 # Curated SPICE models & behavioral macro-models verified under ngspice (DLL & CLI)
 MODEL_LIBRARY: dict[str, dict[str, str]] = {
@@ -98,106 +167,65 @@ MODEL_LIBRARY: dict[str, dict[str, str]] = {
             ".ends OPAMP_GENERIC"
         ),
     },
-    # --- 5-Pin Rail-Aware Op-Amps (inp inn vcc vee out: output swing clamping + Vos + GBW) ---
+    # --- 5-Pin Rail-Aware Op-Amps (inp inn vcc vee out: zero-windup rail clamp + SR + Vos + GBW + rail current) ---
     "LM358_5P": {
         "kind": "subckt",
         "category": "opamp_5p",
-        "description": "5-Pin Rail-Aware LM358 (GBW ~1 MHz, single-supply swing Vcc-1.5V to Vee+0.05V, Vos=2mV)",
-        "spice": (
-            ".subckt LM358_5P inp inn vcc vee out\n"
-            "Vos inp inp_os DC 2m\n"
-            "Rin inp_os inn 2meg\n"
-            "Iq vcc vee DC 0.5m\n"
-            "Egain n1 0 inp_os inn 1e5\n"
-            "Rp n1 n2 1k tc1=2e-4\n"
-            "Cp n2 0 15.915u tc1=-1e-3\n"
-            "Bclamp n3 0 V = min(V(vcc)-1.5, max(V(vee)+0.05, V(n2)))\n"
-            "Rout n3 out 100\n"
-            ".ends LM358_5P"
+        "description": "5-Pin Rail-Aware LM358 (GBW ~1 MHz, SR=0.5 V/us, single-supply swing Vcc-1.5V to Vee+0.05V, Vos=2mV)",
+        "spice": _build_opamp_5p_subckt(
+            "LM358_5P",
+            rin="2meg", aol=1e5, gbw_hz=1e6, sr_v_per_s=5e5, rout=100.0,
+            vos_mv=2.0, iq_ma=0.5, v_hi=1.5, v_lo=0.05, rp_tc1=2e-4, cp_tc1=-1e-3,
         ),
     },
     "LMV358_5P": {
         "kind": "subckt",
         "category": "opamp_5p",
-        "description": "5-Pin Rail-to-Rail LMV358 (GBW ~1 MHz, swing Vcc-0.05V to Vee+0.05V, Vos=1.5mV)",
-        "spice": (
-            ".subckt LMV358_5P inp inn vcc vee out\n"
-            "Vos inp inp_os DC 1.5m\n"
-            "Rin inp_os inn 5meg\n"
-            "Iq vcc vee DC 0.2m\n"
-            "Egain n1 0 inp_os inn 8e4\n"
-            "Rp n1 n2 1k tc1=2e-4\n"
-            "Cp n2 0 12.73u tc1=-1e-3\n"
-            "Bclamp n3 0 V = min(V(vcc)-0.05, max(V(vee)+0.05, V(n2)))\n"
-            "Rout n3 out 80\n"
-            ".ends LMV358_5P"
+        "description": "5-Pin Rail-to-Rail LMV358 (GBW ~1 MHz, SR=0.8 V/us, swing Vcc-0.05V to Vee+0.05V, Vos=1.5mV)",
+        "spice": _build_opamp_5p_subckt(
+            "LMV358_5P",
+            rin="5meg", aol=8e4, gbw_hz=1e6, sr_v_per_s=8e5, rout=80.0,
+            vos_mv=1.5, iq_ma=0.2, v_hi=0.05, v_lo=0.05, rp_tc1=2e-4, cp_tc1=-1e-3,
         ),
     },
     "TL072_5P": {
         "kind": "subckt",
         "category": "opamp_5p",
-        "description": "5-Pin Rail-Aware TL072 JFET Op-Amp (GBW ~3 MHz, swing Vcc-1.5V to Vee+1.5V)",
-        "spice": (
-            ".subckt TL072_5P inp inn vcc vee out\n"
-            "Vos inp inp_os DC 3m\n"
-            "Rin inp_os inn 100meg\n"
-            "Iq vcc vee DC 1.4m\n"
-            "Egain n1 0 inp_os inn 2e5\n"
-            "Rp n1 n2 1k tc1=1.5e-4\n"
-            "Cp n2 0 10.61u tc1=-8e-4\n"
-            "Bclamp n3 0 V = min(V(vcc)-1.5, max(V(vee)+1.5, V(n2)))\n"
-            "Rout n3 out 50\n"
-            ".ends TL072_5P"
+        "description": "5-Pin Rail-Aware TL072 JFET Op-Amp (GBW ~3 MHz, SR=13 V/us, swing Vcc-1.5V to Vee+1.5V)",
+        "spice": _build_opamp_5p_subckt(
+            "TL072_5P",
+            rin="100meg", aol=2e5, gbw_hz=3e6, sr_v_per_s=13e6, rout=50.0,
+            vos_mv=3.0, iq_ma=1.4, v_hi=1.5, v_lo=1.5, rp_tc1=1.5e-4, cp_tc1=-8e-4,
         ),
     },
     "NE5532_5P": {
         "kind": "subckt",
         "category": "opamp_5p",
-        "description": "5-Pin Rail-Aware NE5532 Audio Op-Amp (GBW ~10 MHz, swing Vcc-2V to Vee+2V)",
-        "spice": (
-            ".subckt NE5532_5P inp inn vcc vee out\n"
-            "Vos inp inp_os DC 0.5m\n"
-            "Rin inp_os inn 300k\n"
-            "Iq vcc vee DC 4m\n"
-            "Egain n1 0 inp_os inn 1e5\n"
-            "Rp n1 n2 1k tc1=1.5e-4\n"
-            "Cp n2 0 1.5915u tc1=-6e-4\n"
-            "Bclamp n3 0 V = min(V(vcc)-2.0, max(V(vee)+2.0, V(n2)))\n"
-            "Rout n3 out 30\n"
-            ".ends NE5532_5P"
+        "description": "5-Pin Rail-Aware NE5532 Audio Op-Amp (GBW ~10 MHz, SR=9 V/us, swing Vcc-2V to Vee+2V)",
+        "spice": _build_opamp_5p_subckt(
+            "NE5532_5P",
+            rin="300k", aol=1e5, gbw_hz=10e6, sr_v_per_s=9e6, rout=30.0,
+            vos_mv=0.5, iq_ma=4.0, v_hi=2.0, v_lo=2.0, rp_tc1=1.5e-4, cp_tc1=-6e-4,
         ),
     },
     "OPA2134_5P": {
         "kind": "subckt",
         "category": "opamp_5p",
-        "description": "5-Pin Rail-Aware OPA2134 FET Op-Amp (GBW ~8 MHz, swing Vcc-1.2V to Vee+1.2V)",
-        "spice": (
-            ".subckt OPA2134_5P inp inn vcc vee out\n"
-            "Vos inp inp_os DC 0.5m\n"
-            "Rin inp_os inn 100meg\n"
-            "Iq vcc vee DC 4m\n"
-            "Egain n1 0 inp_os inn 1.2e5\n"
-            "Rp n1 n2 1k tc1=1e-4\n"
-            "Cp n2 0 2.387u tc1=-5e-4\n"
-            "Bclamp n3 0 V = min(V(vcc)-1.2, max(V(vee)+1.2, V(n2)))\n"
-            "Rout n3 out 20\n"
-            ".ends OPA2134_5P"
+        "description": "5-Pin Rail-Aware OPA2134 FET Op-Amp (GBW ~8 MHz, SR=20 V/us, swing Vcc-1.2V to Vee+1.2V)",
+        "spice": _build_opamp_5p_subckt(
+            "OPA2134_5P",
+            rin="100meg", aol=1.2e5, gbw_hz=8e6, sr_v_per_s=20e6, rout=20.0,
+            vos_mv=0.5, iq_ma=4.0, v_hi=1.2, v_lo=1.2, rp_tc1=1e-4, cp_tc1=-5e-4,
         ),
     },
     "OPAMP_GENERIC_5P": {
         "kind": "subckt",
         "category": "opamp_5p",
-        "description": "5-Pin Rail-Aware Generic Op-Amp Macro-Model (GBW ~5 MHz)",
-        "spice": (
-            ".subckt OPAMP_GENERIC_5P inp inn vcc vee out\n"
-            "Rin inp inn 10meg\n"
-            "Iq vcc vee DC 1m\n"
-            "Egain n1 0 inp inn 1e5\n"
-            "Rp n1 n2 1k tc1=1.5e-4\n"
-            "Cp n2 0 3.183u tc1=-8e-4\n"
-            "Bclamp n3 0 V = min(V(vcc)-0.2, max(V(vee)+0.2, V(n2)))\n"
-            "Rout n3 out 50\n"
-            ".ends OPAMP_GENERIC_5P"
+        "description": "5-Pin Rail-Aware Generic Op-Amp Macro-Model (GBW ~5 MHz, SR=5 V/us)",
+        "spice": _build_opamp_5p_subckt(
+            "OPAMP_GENERIC_5P",
+            rin="10meg", aol=1e5, gbw_hz=5e6, sr_v_per_s=5e6, rout=50.0,
+            vos_mv=0.0, iq_ma=1.0, v_hi=0.2, v_lo=0.2, rp_tc1=1.5e-4, cp_tc1=-8e-4,
         ),
     },
     # --- Switches ---
@@ -711,22 +739,27 @@ def synthesize_datasheet_model(
         aol = max(100.0, float(specs.get("aol", 1e5)))
         rout = max(1.0, float(specs.get("rout_ohm", 50.0)))
         vos_mv = float(specs.get("vos_mv", 1.0))
+        sr_v_us = float(specs.get("slew_rate_v_us", max(0.5, gbw / 1e6)))
+        iq_ma = float(specs.get("iq_ma", 1.0))
         v_hi = float(specs.get("v_headroom_hi", 1.2))
         v_lo = float(specs.get("v_headroom_lo", 0.1))
         pins = int(specs.get("pins", 5))
         fp = gbw / aol
         cp_f = 1.0 / (2.0 * math.pi * 1000.0 * fp)
         if pins == 5:
-            spice_model = (
-                f".subckt {safe_part} inp inn vcc vee out\n"
-                f"Vos inp inp_os DC {vos_mv}m\n"
-                f"Rin inp_os inn 10meg\n"
-                f"Egain n1 0 inp_os inn {aol:g}\n"
-                f"Rp n1 n2 1k tc1=1.5e-4\n"
-                f"Cp n2 0 {cp_f:.6g} tc1=-8e-4\n"
-                f"Bclamp n3 0 V = min(V(vcc)-{v_hi:g}, max(V(vee)+{v_lo:g}, V(n2)))\n"
-                f"Rout n3 out {rout:g}\n"
-                f".ends {safe_part}"
+            spice_model = _build_opamp_5p_subckt(
+                safe_part,
+                rin="10meg",
+                aol=aol,
+                gbw_hz=gbw,
+                sr_v_per_s=sr_v_us * 1e6,
+                rout=rout,
+                vos_mv=vos_mv,
+                iq_ma=iq_ma,
+                v_hi=v_hi,
+                v_lo=v_lo,
+                rp_tc1=1.5e-4,
+                cp_tc1=-8e-4,
             )
             tb = (
                 f"* Testbench {safe_part}\n"

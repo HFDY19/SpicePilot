@@ -49,6 +49,85 @@ def _safe_float(val: float) -> float:
     return float(val)
 
 
+def _select_minmax_indices(
+    length: int,
+    signal_arrays: list[list[float]],
+    max_points: int = 20000,
+) -> list[int]:
+    """Select strictly increasing indices preserving per-bucket Min/Max spikes across all signals."""
+    if length <= max_points:
+        return list(range(length))
+    if not signal_arrays:
+        step = max(1, length // max_points)
+        idx = list(range(0, length, step))
+        if idx[-1] != length - 1:
+            idx.append(length - 1)
+        return idx
+
+    # Rank signals by dynamic range so switching/active nodes get highest bucket resolution
+    ranked: list[tuple[float, list[float]]] = []
+    for arr in signal_arrays:
+        if len(arr) != length:
+            continue
+        span = max(arr) - min(arr)
+        if math.isfinite(span) and span > 1e-12:
+            ranked.append((span, arr))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+
+    if not ranked:
+        step = max(1, length // max_points)
+        idx = list(range(0, length, step))
+        if idx[-1] != length - 1:
+            idx.append(length - 1)
+        return idx
+
+    keep: set[int] = {0, length - 1}
+    primary = [arr for _, arr in ranked[:4]]
+    secondary = [arr for _, arr in ranked[4:12]]
+
+    # Budget buckets so total unique indices stay comfortably within max_points
+    sec_budget = min(2000, len(secondary) * 400)
+    prim_budget = max(2000, max_points - sec_budget - 16)
+    n_buckets = max(500, min(9000, prim_budget // (2 * len(primary))))
+
+    for b in range(n_buckets):
+        s = (b * length) // n_buckets
+        e = ((b + 1) * length) // n_buckets
+        if e <= s:
+            continue
+        for arr in primary:
+            sub = arr[s:e]
+            v_min = min(sub)
+            v_max = max(sub)
+            keep.add(s + sub.index(v_min))
+            keep.add(s + sub.index(v_max))
+
+    if secondary:
+        n_sec = max(100, min(400, sec_budget // (2 * len(secondary))))
+        for b in range(n_sec):
+            s = (b * length) // n_sec
+            e = ((b + 1) * length) // n_sec
+            if e <= s:
+                continue
+            for arr in secondary:
+                sub = arr[s:e]
+                keep.add(s + sub.index(min(sub)))
+                keep.add(s + sub.index(max(sub)))
+
+    sorted_idx = sorted(keep)
+    if len(sorted_idx) > max_points:
+        # Preserve global extrema of every signal while trimming evenly to max_points
+        must_keep: set[int] = {0, length - 1}
+        for _, arr in ranked:
+            must_keep.add(arr.index(min(arr)))
+            must_keep.add(arr.index(max(arr)))
+        others = [i for i in sorted_idx if i not in must_keep]
+        rem_slots = max(1, max_points - len(must_keep))
+        stride = max(1, len(others) // rem_slots)
+        sorted_idx = sorted(must_keep.union(others[::stride]))
+    return sorted_idx
+
+
 class _NgSpiceSession:
     """Holds an initialized libngspice DLL handle and runs multiple netlists cleanly."""
 
@@ -173,7 +252,7 @@ class _NgSpiceSession:
             vec_ptr = self.lib.ngSpice_AllVecs(plot_name.encode("utf-8"))
             if not vec_ptr:
                 continue
-            plot_vecs: dict[str, Any] = {}
+            raw_entries: list[tuple[str, bool, int, list[float], list[float] | None]] = []
             idx = 0
             while vec_ptr[idx]:
                 vname = vec_ptr[idx].decode("utf-8", errors="replace")
@@ -187,15 +266,48 @@ class _NgSpiceSession:
                 if length <= 0:
                     continue
 
-                step = max(1, length // 20000) if length > 20000 else 1
-
                 if (info.v_flags & VF_COMPLEX) and info.v_compdata:
-                    real_vals = [_safe_float(info.v_compdata[i].cx_real) for i in range(0, length, step)]
-                    imag_vals = [_safe_float(info.v_compdata[i].cx_imag) for i in range(0, length, step)]
-                    plot_vecs[vname] = {"complex": True, "real": real_vals, "imag": imag_vals}
+                    step = max(1, length // 20000) if length > 20000 else 1
+                    idxs = list(range(0, length, step))
+                    if idxs[-1] != length - 1:
+                        idxs.append(length - 1)
+                    real_vals = [_safe_float(info.v_compdata[i].cx_real) for i in idxs]
+                    imag_vals = [_safe_float(info.v_compdata[i].cx_imag) for i in idxs]
+                    raw_entries.append((vname, True, len(idxs), real_vals, imag_vals))
                 elif info.v_realdata:
-                    real_vals = [_safe_float(info.v_realdata[i]) for i in range(0, length, step)]
-                    plot_vecs[vname] = {"complex": False, "real": real_vals}
+                    # Fast bulk ctypes slice copy into Python list
+                    raw_real = info.v_realdata[0:length]
+                    raw_entries.append((vname, False, length, raw_real, None))
+
+            # Apply shared Min-Max envelope decimation for real vectors exceeding 20,000 points
+            real_lengths = {
+                length for (_vn, is_c, length, _rv, _iv) in raw_entries if not is_c and length > 20000
+            }
+            decim_idx_by_len: dict[int, list[int]] = {}
+            axis_names = {"time", "frequency", "v-sweep", "i-sweep", "temp-sweep"}
+            for rlen in real_lengths:
+                sig_arrays = [
+                    rv
+                    for (vn, is_c, length, rv, _iv) in raw_entries
+                    if not is_c and length == rlen and vn.lower() not in axis_names
+                ]
+                decim_idx_by_len[rlen] = _select_minmax_indices(rlen, sig_arrays, max_points=20000)
+
+            plot_vecs: dict[str, Any] = {}
+            for vname, is_complex, length, real_arr, imag_arr in raw_entries:
+                if is_complex:
+                    plot_vecs[vname] = {"complex": True, "real": real_arr, "imag": imag_arr}
+                elif length in decim_idx_by_len:
+                    keep = decim_idx_by_len[length]
+                    plot_vecs[vname] = {
+                        "complex": False,
+                        "real": [_safe_float(real_arr[i]) for i in keep],
+                    }
+                else:
+                    plot_vecs[vname] = {
+                        "complex": False,
+                        "real": [_safe_float(v) for v in real_arr],
+                    }
             if plot_vecs:
                 plots[plot_name] = plot_vecs
 
