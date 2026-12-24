@@ -4,6 +4,16 @@
 
 **SpicePilot** 是一款原生接入 **嘉立创 EDA 专业版 (EasyEDA Pro)** 的 AI 辅助电路仿真、极限边界搜索、SOA 降额审查与闭环调参工具（提供标准 **`.eext` 嘉立创扩展插件** + **21 工具 MCP Server** + **16 工具 AI Agent** + **Agent Skill** + **CLI**），原生直连本机嘉立创 EDA 自带的 `ngspice.dll` 常驻物理仿真引擎，并支持 **DeepSeek (DS) / OpenAI (GPT) / Google Gemini** 三大模型一键切换与同台对比。
 
+### 🎬 项目演示视频与实机画面
+
+> 📺 **完整中文配音演示视频（4 分 14 秒，涵盖使用场景、3 套案例实操、2 kHz 条件变更、缺失网络异常处理与复现方法）**：[点击下载/查看 `demo/spicepilot_demo.mp4`](demo/spicepilot_demo.mp4)
+
+![SpicePilot 嘉立创插件实机演示预览](demo/preview.gif)
+
+| RC 滤波闭环与核验 BOM | LM358 5 脚轨感知与安全回写核验弹窗 | 12V→5V Buck SOA 电热降额审查 |
+|---|---|---|
+| ![RC 闭环](demo/screenshots/rc_tuned_bom.png) | ![LM358 回写预览](demo/screenshots/lm358_writeback_preview.png) | ![Buck SOA 审查](demo/screenshots/buck_soa_derating.png) |
+
 ---
 
 ## 一、为什么做 SpicePilot（痛点与挑战目标）
@@ -27,14 +37,14 @@ SpicePilot 直接在 **嘉立创 EDA 专业版原理图界面内部** 打通完�
 
 | 挑战目标条目 | 实现模块与机制 | 复现验证命令 / 入口 | 实测验收结果 | 状态 |
 |---|---|---|---|---|
-| **1. 原生接入嘉立创 EDA 专业版** | [lceda-extension/](lceda-extension/) 原生 `.eext` 插件（`headerMenus` + `eda.sys_IFrame` + `sch_PrimitiveComponent` + `sch_SelectControl` + `pcb_PrimitiveLine`）+ `spicepilot bridge` 本地桥接（含随机启动 Token + Origin 白名单防 CSRF） | 导入 `lceda-extension/dist/spicepilot-lceda.eext` 并双击 `start_lceda_bridge.bat` | `extension.json` / `dist/index.js` / `iframe/panel.html` 打包通过，零 JS 报错，支持直读/切片/高亮/合并属性与 `Supplier Part` 回写 | ✅ 已完成 |
-| **2. 自动解析嘉立创原理图拓扑与切片** | [lceda_topology.py](spicepilot/spice/lceda_topology.py) 支持插件实时 JSON、导出网表 JSON、离线 `.epro`（含原生 `SHEET/*/*.esch` + `SYMBOL/*.esym` 仿射几何解析）及局部子电路切片，兼容 `±12V` 双电源、`10F` vs `10f`、`1MΩ→1meg` / `4K7` / `100nF 50V` | `spicepilot lceda case1_rc_filter_sch` | 3 套嘉立创原理图与原生 `.epro`/`.esch` 100% 自动转为可运行 SPICE 网表并保留图元 ID | ✅ 已完成 |
-| **3. 自动补全校验与 Datasheet 合成模型** | [model_library.py](spicepilot/spice/model_library.py) 内置 5 脚轨感知运放（`LM358_5P` 等，支持单/双电源削顶与多单元拆分）、二极管/开关/BJT/MOSFET/LDO 及 Datasheet 参数化合成自检 | `spicepilot lceda case2_lm358_amp_sch` / `case3_buck_filter_sch` | `LM358DR → LM358_5P`（实测 5V 单电源 `3.46V/0.05V` 削波）、`SW_BUCK`、`SS34` 自动补全校验 | ✅ 已完成 |
-| **4. 多工况仿真、SOA 审查与 PCB 寄生** | [backend.py](spicepilot/spice/backend.py)（常驻 `ngspice.dll` 进程池提速 8x+）+ [metrics.py](spicepilot/spice/metrics.py)（全滤波类型/FFT THD/开环 PM）+ [soa_stress.py](spicepilot/spice/soa_stress.py) + [pcb_parasitics.py](spicepilot/spice/pcb_parasitics.py) | `spicepilot sim` / `mc` / `sweep` / `soa` | 实测捕获 Buck 电感 `5.64A` 磁饱和、肖特基 `192mW` 导通功耗、负载过功率及 Pre/Post-Layout 寄生对比 | ✅ 已完成 |
-| **5. 极限边界搜索与 3 轴按实例根因定位** | [boundary_rca.py](spicepilot/spice/boundary_rca.py) 含多翻转点温度/负载/供电波动边界、多指标最坏角、按实例克隆有源扰动与器件/节点贡献排名 | `spicepilot lceda case1_rc_filter_sch` | RC 滤波精准搜出 **76.9°C** 温度越界阈值，温漂/容差归因定位至 `C1`/`R1` 与节点 `vout` 并联动升级 `C0G` | ✅ 已完成 |
-| **6. 参数修正闭环、基础库选型与多模型** | [models/](spicepilot/models/) + [loop.py](spicepilot/agent/loop.py) + [lcsc_basic_lib.py](spicepilot/spice/lcsc_basic_lib.py)（支持 **DeepSeek / GPT / Gemini** + 立创 SMT 基础库联合寻优） | `spicepilot agent` / `benchmark` / `optimize` | 支持 DS/GPT/Gemini 16 工具闭环调参与免 Key SciPy+E24/立创基础库物理闭环 | ✅ 已完成 |
-| **7. 交付可复现仿真工程与关键波形** | `export_reproducible_project()` 自动导出独立目录与 `.zip`（含修正前后指标表、边界对比表、对比波形图、根因图、含立创编号与基础库覆盖率的纯物理 BOM ECO、`reproduce.py`） | `spicepilot lceda <case>` 或插件内「📦 导出可复现工程」 | 自动产出 10 份完整可复现文件并通过独立脚本复测 | ✅ 已完成 |
-| **8. 生态交付（21 工具 MCP + Skill + 自动化测试）** | 21 工具 [mcp_server.py](spicepilot/mcp_server.py) + [SKILL.md](skills/spicepilot/SKILL.md) + `tests/` | `pytest -v` / `spicepilot mcp` | 全部单元测试与真实 `ngspice.dll` 集成测试通过 | ✅ 已完成 |
+| **1. 原生接入嘉立创 EDA 专业版** | [lceda-extension/](lceda-extension/) 原生 `.eext` 插件（`headerMenus` + `eda.sys_IFrame` + `sch_PrimitiveComponent` + `sch_SelectControl` + `pcb_PrimitiveLine`）+ `spicepilot bridge` 本地桥接（含随机启动 Token + Origin 白名单防 CSRF） | 导入 `lceda-extension/dist/spicepilot-lceda.eext` 并双击 `start_lceda_bridge.bat` | 打包通过，零 JS 报错，支持直读/切片/高亮、**回写安全门禁与预览确认弹窗**、回读校验与一键撤销 | ✅ 已完成 |
+| **2. 自动解析嘉立创原理图拓扑与异常拦截** | [lceda_topology.py](spicepilot/spice/lceda_topology.py) 支持实时 JSON、导出网表、离线 `.epro`（含 `SHEET/*/*.esch` + `SYMBOL/*.esym` 仿射解析）及子电路切片；严格区分显式 `NC` 与缺失网络 | `spicepilot lceda case1_rc_filter_sch` | 3 套原理图与原生 `.epro`/`.esch` 100% 自动解析；缺失引脚网络自动阻断优化与回写 | ✅ 已完成 |
+| **3. 自动补全校验与 Datasheet 合成模型** | [model_library.py](spicepilot/spice/model_library.py) 内置 5 脚轨感知运放（`LM358_5P` 等，标注 `model_tier` 与局限）、二极管/开关/BJT/MOSFET/LDO 及 Datasheet 参数化合成自检 | `spicepilot lceda case2_lm358_amp_sch` / `case3_buck_filter_sch` | `LM358DR → LM358_5P`（实测 5V 单电源 `3.46V/0.05V` 削波）、`SW_BUCK`、`SS34` 与合成模型全部通过 `ngspice.dll` 自检 | ✅ 已完成 |
+| **4. 多工况仿真、SOA 审查与 PCB 寄生** | [backend.py](spicepilot/spice/backend.py)（常驻 `ngspice.dll` 进程池）+ [metrics.py](spicepilot/spice/metrics.py) + [soa_stress.py](spicepilot/spice/soa_stress.py)（标注 `rating_source`）+ [pcb_parasitics.py](spicepilot/spice/pcb_parasitics.py) | `spicepilot sim` / `mc` / `sweep` / `soa` | 实测捕获 Buck 电感 `5.64A` 磁饱和、肖特基 `192mW` 导通功耗、负载过功率及 Pre/Post-Layout 寄生对比 | ✅ 已完成 |
+| **5. 统一规格解析、极限边界与 3 轴 RCA** | `resolve_effective_spec()` 统一目标解析（支持 `±%`/`±dB`/单边上下限/范围覆盖）+ [boundary_rca.py](spicepilot/spice/boundary_rca.py)（分段安全温区、多电源轨供电扫描与 3 轴按实例归因） | `spicepilot lceda case1_rc_filter_sch --goal "截止频率 2 kHz"` | 1 kHz 精准搜出 **73.4°C** 温漂阈值并归因 `C1`/`R1`；2 kHz 覆盖目标收敛至 **2070.6 Hz** 达标 | ✅ 已完成 |
+| **6. 严格区间寻优与核验立创基础库选型** | [analysis.py](spicepilot/spice/analysis.py)（严格区间内离散 E24/E96 寻优与独立状态报告）+ [lcsc_basic_lib.py](spicepilot/spice/lcsc_basic_lib.py)（全核验 LCSC 料号/MPN 与严格耐压功率过滤）+ DS/GPT/Gemini 多模型 | `spicepilot agent` / `benchmark` / `optimize` | 杜绝越界标准值、无合格料拒绝回退、超差近似件需经 `ngspice` 复算门槛 | ✅ 已完成 |
+| **7. 交付可复现仿真工程与关键波形** | `export_reproducible_project()` 自动导出独立目录与 `.zip`（含生效规格表、默认假设、模型精度说明、对比波形图、根因图、核验 BOM ECO、支持 `--full` 的独立 `reproduce.py`） | `spicepilot lceda <case>` 或插件内「📦 导出可复现工程」 | 自动产出 10 份完整可复现文件，`python reproduce.py --full` 独立复测通过 | ✅ 已完成 |
+| **8. 生态交付（21 工具 MCP + Skill + 64 项测试）** | 21 工具 [mcp_server.py](spicepilot/mcp_server.py) + 16 工具 Agent + [SKILL.md](skills/spicepilot/SKILL.md) + `tests/` | `pytest -v` / `spicepilot mcp` | **64 / 64** 单元测试与真实 `ngspice.dll` 集成回归测试全部通过 | ✅ 已完成 |
 
 ---
 
@@ -177,8 +187,9 @@ pytest -v
 ```
 
 ### 3. 现有局限与后续计划
-* `.epro` 离线文件已支持内嵌 JSON 拓扑及原生明文 JSON-Lines（`SHEET/*/*.esch` + `SYMBOL/*.esym` 仿射几何坐标）解析；对于多页超大型工程或需双向画布交互场景，推荐直接使用本项目的 **嘉立创 EDA 专业版 `.eext` 插件**（支持框选局部子电路切片、画布高亮、PCB 走线采集与 `Value + Supplier Part` 回写）。
-* 内置 SPICE 模型库已覆盖 30+ 高频常用器件（含 5 脚轨感知运放与 Datasheet 参数化合成器）；复杂专有数字/混合信号 IC（如带内部寄存器配置的电源管理芯片）仍建议结合厂商加密/解密 `.lib` 文件外挂仿真。
+* **Buck 模型近似**：内置案例 3 的 Buck 电路采用固定占空比受控开关 + `SS34` 续流开环模型，适合评估 LC 滤波纹波、续流导通与负载瞬态；未建模闭环 PWM 稳压反馈，因此供电 ±10% 扫描会如实反映开环输出随输入同比例变化。
+* **离线物料目录范围**：[lcsc_basic_lib.py](spicepilot/spice/lcsc_basic_lib.py) 为经过交叉核验的精选常用子集（标注了来源与核验日期 `2026-12-18`）；未命中目录或超出额定值范围的器件会显式返回空料号并禁止自动写入 `Supplier Part`，实际采购下单前请结合立创商城实时库存、价格与基础库状态复核。
+* **离线 `.epro` 与大模型验证**：离线 `.epro` 已支持内嵌 JSON 及原生 `SHEET/*/*.esch` + `SYMBOL/*.esym` 解析；多页复杂工程建议直接使用 `.eext` 插件框选子电路切片仿真。导出包内的 `reproduce.py` 需在安装了 SpicePilot 与 `ngspice` 的环境中运行。
 
 ---
 
