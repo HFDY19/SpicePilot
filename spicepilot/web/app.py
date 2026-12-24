@@ -343,15 +343,19 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
     )
 
     _ALLOWED_ORIGIN_RE = re.compile(
-        r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|file://.*|app://.*|https://(?:pro\.)?(?:lceda\.cn|easyeda\.com))$",
+        r"^(?:https?://(?:127\.0\.0\.1|localhost)(?::\d+)?|app://.*|https://(?:pro\.)?(?:lceda\.cn|easyeda\.com))$",
         re.IGNORECASE,
     )
-    # Protect API-key mutations AND paid LLM execution endpoints consistently; local project export stays smooth
+    # When SPICEPILOT_BRIDGE_TOKEN is enabled, protect mutating/compute/file-serving API endpoints
     _TOKEN_PROTECTED_PATHS = {
         "/api/config/provider",
         "/api/config/test",
         "/api/agent/stream",
         "/api/compare",
+        "/api/montecarlo",
+        "/api/sweep",
+        "/api/optimize",
+        "/api/lceda/export-project",
     }
 
     app.add_middleware(
@@ -370,12 +374,13 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
         token_valid = bool(expected_token and provided and secrets.compare_digest(provided, expected_token))
 
         if origin:
-            if origin.lower() == "null":
-                # Only allow Origin: null (e.g. sandboxed/Electron iframe) if valid token provided or --no-token mode
+            o_low = origin.lower()
+            if o_low == "null" or o_low.startswith("file://"):
+                # Require valid X-SpicePilot-Token for sandboxed/local file:// origins when token auth is enabled
                 if expected_token and not token_valid and request.method != "OPTIONS":
                     return JSONResponse(
                         status_code=403,
-                        content={"detail": "Origin 'null' requires a valid X-SpicePilot-Token when bridge token auth is enabled."},
+                        content={"detail": f"Origin '{origin}' requires a valid X-SpicePilot-Token when bridge token auth is enabled."},
                     )
             elif not _ALLOWED_ORIGIN_RE.match(origin):
                 return JSONResponse(
@@ -383,12 +388,9 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
                     content={"detail": f"Blocked untrusted cross-origin request from Origin: {origin}"},
                 )
 
-        if (
-            expected_token
-            and request.method != "OPTIONS"
-            and request.url.path in _TOKEN_PROTECTED_PATHS
-            and not token_valid
-        ):
+        path = request.url.path
+        is_protected = path in _TOKEN_PROTECTED_PATHS or path.startswith("/api/runs/")
+        if expected_token and request.method != "OPTIONS" and is_protected and not token_valid:
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Missing or invalid X-SpicePilot-Token for protected bridge endpoint."},
@@ -1137,6 +1139,8 @@ def create_app(initial_config: SpicePilotConfig | None = None) -> FastAPI:
             category=category,
             specs=specs,
             verify=bool(payload.get("verify", True)),
+            dll_override=config.ngspice_dll_path,
+            bin_override=config.ngspice_bin_path,
         )
 
     @app.post("/api/lceda/pcb-parasitics")

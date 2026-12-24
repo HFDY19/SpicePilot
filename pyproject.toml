@@ -36,5 +36,8 @@ spicepilot = "spicepilot.cli:app"
 [tool.setuptools.packages.find]
 include = ["spicepilot*"]
 
+[tool.setuptools.package-data]
+spicepilot = ["web/static/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

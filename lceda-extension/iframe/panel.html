@@ -1247,19 +1247,21 @@
         mergedProps["LCSC Part"] = ch.lcsc_part;
       }
 
+      const shouldUpdateName = !liveName || liveName.trim() === String(ch.old_value || "").trim();
+      const modifyPayload = shouldUpdateName
+        ? { name: ch.new_value, otherProperty: mergedProps }
+        : { otherProperty: mergedProps };
+
       let okOne = false;
       try {
-        await EDA.sch_PrimitiveComponent.modify(meta.primitiveId, {
-          name: ch.new_value,
-          otherProperty: mergedProps,
-        });
+        await EDA.sch_PrimitiveComponent.modify(meta.primitiveId, modifyPayload);
         okOne = true;
       } catch (_err) {
         try {
           const comp = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
           if (comp && typeof comp.toAsync === "function") {
             const ac = comp.toAsync();
-            if (typeof ac.setState_Name === "function") ac.setState_Name(ch.new_value);
+            if (shouldUpdateName && typeof ac.setState_Name === "function") ac.setState_Name(ch.new_value);
             if (typeof ac.setState_OtherProperty === "function") ac.setState_OtherProperty(mergedProps);
             await ac.done();
             okOne = true;
@@ -1271,7 +1273,11 @@
         let readbackOk = true;
         try {
           const after = await EDA.sch_PrimitiveComponent.get(meta.primitiveId);
-          if (after && typeof after.getState_Name === "function") {
+          if (after && typeof after.getState_OtherProperty === "function") {
+            const curProps = after.getState_OtherProperty() || {};
+            if (curProps.Value && String(curProps.Value) !== String(ch.new_value)) readbackOk = false;
+          }
+          if (shouldUpdateName && after && typeof after.getState_Name === "function") {
             const cur = String(after.getState_Name() || "");
             if (cur && cur !== ch.new_value) readbackOk = false;
           }
@@ -1280,11 +1286,13 @@
           primitiveId: meta.primitiveId,
           designator: origDes,
           prevName: liveName,
+          updatedName: shouldUpdateName,
           prevOtherProperty: { ...existingProps },
           meta,
         });
         meta.otherProperty = mergedProps;
-        written.push(`${origDes}: ${ch.old_value} → ${ch.new_value}${readbackOk ? " (回读通过)" : " (回读差异，请核查)"}`);
+        const nameNote = shouldUpdateName ? "" : " (已保留原器件库 Name)";
+        written.push(`${origDes}: ${ch.old_value} → ${ch.new_value}${nameNote}${readbackOk ? " (回读通过)" : " (回读差异，请核查)"}`);
       } else {
         failed.push(origDes);
       }

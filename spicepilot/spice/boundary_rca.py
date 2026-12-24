@@ -22,6 +22,7 @@ from spicepilot.spice.eda_bridge import generate_bom_diff
 from spicepilot.spice.metrics import extract_metrics
 from spicepilot.spice.parser import (
     format_eng_value,
+    join_spice_continuations,
     parse_eng_value,
     parse_netlist,
     update_netlist_values,
@@ -31,16 +32,16 @@ from spicepilot.spice.plotter import plot_simulation
 
 def inject_realistic_tempcos(
     netlist: str,
-    r_tc1: float = 150e-6,
-    c_tc1: float = -1500e-6,
+    r_tc1: float = 100e-6,
+    c_tc1: float = -600e-6,
     l_tc1: float = 300e-6,
     only_designator: str | None = None,
     dielectric_hints: dict[str, str] | None = None,
 ) -> str:
     """Append realistic physical temperature coefficients (tc1/tc2) to top-level R/C/L components.
 
-    Distinguishes C0G/NP0 (near-zero 30 ppm/°C) vs X7R/X5R (parabolic tc2 rolloff at high/low T).
-    If `only_designator` is provided, only that component receives tempcos (for temperature attribution).
+    Distinguishes C0G/NP0 (near-zero 30 ppm/°C) vs EIA X7R (±15% over -55~125°C, tc1=-600ppm/°C, tc2=-9e-6/°C²)
+    vs X5R. Default resistor tc1=+100ppm/°C matches thick-film 1% specs and report documentation.
     """
     tc_map = {"R": f"tc1={r_tc1:.6g}", "L": f"tc1={l_tc1:.6g}"}
     only_u = only_designator.strip().upper() if only_designator else None
@@ -79,10 +80,10 @@ def inject_realistic_tempcos(
                     if any(tag in (diel + " " + line.upper()) for tag in ("C0G", "NP0")):
                         out_lines.append(f"{line} tc1=3e-5")
                     elif "X5R" in (diel + " " + line.upper()):
-                        out_lines.append(f"{line} tc1={c_tc1:.6g} tc2=-2.5e-5")
+                        out_lines.append(f"{line} tc1=-1e-3 tc2=-1.6e-5")
                     else:
-                        # Realistic X7R linear+parabolic drift
-                        out_lines.append(f"{line} tc1={c_tc1:.6g} tc2=-1.2e-5")
+                        # Realistic EIA X7R linear+parabolic drift (~-15% at 125°C, within ±15% over -55~125°C)
+                        out_lines.append(f"{line} tc1={c_tc1:.6g} tc2=-9e-6")
                     continue
         out_lines.append(line)
     return "\n".join(out_lines) + "\n"
@@ -206,12 +207,14 @@ def _perturb_active_device_model(
                 except ValueError:
                     return None, ""
     elif kind in ("D", "Q", "M"):
-        mod_pat = re.compile(rf"(?im)^\.model\s+{re.escape(model_name)}\s+\w+\([^\n]+\)")
-        m = mod_pat.search(netlist)
+        # Join SPICE '+' continuation lines so multi-line .model blocks are matched cleanly
+        joined_net = "\n".join(line_txt for _ln, line_txt in join_spice_continuations(netlist))
+        mod_pat = re.compile(rf"(?im)^\.model\s+{re.escape(model_name)}\s+\w+\s*\([^\n]+\)")
+        m = mod_pat.search(joined_net)
         if m:
             orig_line = m.group(0)
             param_key = "RS" if kind == "D" else ("BF" if kind == "Q" else "VTO")
-            pp = re.compile(rf"(?i)(\b{param_key}=)([^\s\)]+)")
+            pp = re.compile(rf"(?i)(\b{param_key}\s*=\s*)([^\s\)]+)")
             mp = pp.search(orig_line)
             if mp:
                 try:
@@ -601,17 +604,34 @@ def search_failure_boundaries(
     safe_scales = [p["tol_scale"] for p in corner_points if p["passed"]]
     worst_side = wc_1x_high if not wc_1x_high.get("passed", True) else wc_1x_low
 
-    # P1: Multi-rail Supply Line Regulation (±10% DC supply voltage check across ALL DC rails)
+    # P1/P2-2.7: Multi-rail Supply Line Regulation (±10% DC supply voltage check across ALL DC rails,
+    # supporting both explicit 'DC <val>' and standard SPICE shorthand 'Vcc vcc 0 5')
     supply_line: dict[str, Any] = {"found": False, "rails": [], "points": []}
-    dc_sources = [c for c in summary.components if c.kind == "V" and "DC" in c.value.upper() and "AC" not in c.value.upper()]
+
+    def _extract_pure_dc_voltage(val_str: str) -> float | None:
+        up = val_str.upper()
+        if any(k in up for k in ("AC", "PULSE", "SIN", "PWL", "EXP", "SFFM")):
+            return None
+        m_dc = re.search(r"\bDC\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[a-zA-Z]*)", val_str, re.IGNORECASE)
+        if m_dc:
+            try:
+                return parse_eng_value(m_dc.group(1))
+            except ValueError:
+                return None
+        toks = val_str.split()
+        if toks:
+            try:
+                return parse_eng_value(toks[0])
+            except ValueError:
+                return None
+        return None
+
+    dc_sources = [c for c in summary.components if c.kind == "V" and _extract_pure_dc_voltage(c.value) is not None]
     if dc_sources:
         rails_results: list[dict[str, Any]] = []
         for vsrc in dc_sources:
-            m_dc = re.search(r"DC\s+([+-]?\d+(?:\.\d+)?)", vsrc.value, re.IGNORECASE)
-            if not m_dc:
-                continue
-            v_nom = float(m_dc.group(1))
-            if abs(v_nom) < 1e-6:
+            v_nom = _extract_pure_dc_voltage(vsrc.value)
+            if v_nom is None or abs(v_nom) < 1e-6:
                 continue
             s_pts: list[dict[str, Any]] = []
             for factor in (0.9, 1.0, 1.1):

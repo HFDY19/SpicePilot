@@ -315,6 +315,21 @@ def build_tool_definitions() -> list[ToolDefinition]:
                             },
                         },
                     },
+                    "spec_bounds": {
+                        "type": "object",
+                        "description": "Optional strict pass/fail spec bounds used for lexicographic E-series + LCSC Basic ranking.",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "min": {"type": "number"},
+                                "max": {"type": "number"},
+                            },
+                        },
+                    },
+                    "prefer_lcsc_basic": {
+                        "type": "boolean",
+                        "description": "Prefer LCSC SMT Basic Library parts among passing discrete candidates (default true).",
+                    },
                     "output_node": {
                         "type": "string",
                         "description": "Target output node name (default 'out').",
@@ -754,21 +769,33 @@ class SpiceToolRuntime:
                     netlist=self.current_netlist,
                     tunable_params=arguments.get("tunable_params") or [],
                     objectives=arguments.get("objectives") or {},
+                    spec_bounds=arguments.get("spec_bounds"),
                     output_node=output_node,
                     input_node=input_node,
                     snap_e_series=str(arguments.get("snap_e_series", "E24")),
+                    prefer_lcsc_basic=bool(arguments.get("prefer_lcsc_basic", True)),
                     max_evals=int(arguments.get("max_evals", 35)),
                     dll_override=self.dll_override,
                     bin_override=self.bin_override,
                 )
-                if res.get("ok") and res.get("final_netlist"):
+                applied_to_working = False
+                if res.get("can_auto_apply") and res.get("final_netlist"):
                     self.current_netlist = res["final_netlist"]
+                    applied_to_working = True
                     if res.get("changes"):
                         self._pending_changes.extend(res["changes"])
                 if not res.get("ok"):
                     return res
                 return {
-                    "ok": True,
+                    "ok": bool(res.get("ok")),
+                    "simulation_ok": res.get("simulation_ok", True),
+                    "params_valid": res.get("params_valid", True),
+                    "feasible": res.get("feasible", True),
+                    "nominal_passed": res.get("nominal_passed", False),
+                    "can_auto_apply": res.get("can_auto_apply", False),
+                    "applied_to_working_netlist": applied_to_working,
+                    "spec_failures": res.get("spec_failures", []),
+                    "infeasible_reason": res.get("infeasible_reason", ""),
                     "evaluations": res["evaluations"],
                     "snap_e_series": res["snap_e_series"],
                     "baseline_loss": res["baseline_loss"],
@@ -777,6 +804,7 @@ class SpiceToolRuntime:
                     "final_metrics": res["final_metrics"],
                     "continuous_optimum": res["continuous_optimum"],
                     "changes": res["changes"],
+                    "lcsc_recommendations": res.get("lcsc_recommendations", []),
                 }
 
             if tool_name == "generate_bom_diff":

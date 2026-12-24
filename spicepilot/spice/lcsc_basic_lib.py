@@ -14,27 +14,42 @@ from typing import Any
 from spicepilot.spice.parser import parse_eng_value
 
 CATALOG_SOURCE = "LCSC/JLCPCB catalog & manufacturer datasheet cross-check"
-CATALOG_VERIFIED_DATE = "2026-12-18"
+CATALOG_VERIFIED_DATE = "2026-12-25"
 
 # Web-verified LCSC / JLCPCB resistors (MPN + LCSC C-code verified against LCSC/JLCPCB records)
 LCSC_BASIC_RESISTORS: list[dict[str, Any]] = [
     {"lcsc": "C22859", "mpn": "0603WAF100JT5E", "mfr": "UNI-ROYAL", "val": "10", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C22775", "mpn": "0603WAF1000T5E", "mfr": "UNI-ROYAL", "val": "100", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C23179", "mpn": "0603WAF4700T5E", "mfr": "UNI-ROYAL", "val": "470", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C21190", "mpn": "0603WAF1001T5E", "mfr": "UNI-ROYAL", "val": "1k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C22765", "mpn": "0603WAF1201T5E", "mfr": "UNI-ROYAL", "val": "1.2k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C22843", "mpn": "0603WAF1501T5E", "mfr": "UNI-ROYAL", "val": "1.5k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C2907085", "mpn": "0603WAF1601T5E", "mfr": "UNI-ROYAL", "val": "1.6k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": False, "price": 0.004},
     {"lcsc": "C4190", "mpn": "0603WAF2201T5E", "mfr": "UNI-ROYAL", "val": "2.2k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C13167", "mpn": "0603WAF2701T5E", "mfr": "UNI-ROYAL", "val": "2.7k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C4211", "mpn": "0603WAF3001T5E", "mfr": "UNI-ROYAL", "val": "3k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C22978", "mpn": "0603WAF3301T5E", "mfr": "UNI-ROYAL", "val": "3.3k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C23162", "mpn": "0603WAF4701T5E", "mfr": "UNI-ROYAL", "val": "4.7k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C23186", "mpn": "0603WAF5101T5E", "mfr": "UNI-ROYAL", "val": "5.1k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C23189", "mpn": "0603WAF5601T5E", "mfr": "UNI-ROYAL", "val": "5.6k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C23212", "mpn": "0603WAF6801T5E", "mfr": "UNI-ROYAL", "val": "6.8k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C25981", "mpn": "0603WAF8201T5E", "mfr": "UNI-ROYAL", "val": "8.2k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C25804", "mpn": "0603WAF1002T5E", "mfr": "UNI-ROYAL", "val": "10k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C22790", "mpn": "0603WAF1202T5E", "mfr": "UNI-ROYAL", "val": "12k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C22809", "mpn": "0603WAF1502T5E", "mfr": "UNI-ROYAL", "val": "15k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C4184", "mpn": "0603WAF2002T5E", "mfr": "UNI-ROYAL", "val": "20k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C31850", "mpn": "0603WAF2202T5E", "mfr": "UNI-ROYAL", "val": "22k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C22967", "mpn": "0603WAF2702T5E", "mfr": "UNI-ROYAL", "val": "27k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C18681", "mpn": "0603WAF3002T5E", "mfr": "UNI-ROYAL", "val": "30k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": False, "price": 0.004},
+    {"lcsc": "C4216", "mpn": "0603WAF3302T5E", "mfr": "UNI-ROYAL", "val": "33k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C25819", "mpn": "0603WAF4702T5E", "mfr": "UNI-ROYAL", "val": "47k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C23188", "mpn": "0603WAF5102T5E", "mfr": "UNI-ROYAL", "val": "51k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C23213", "mpn": "0603WAF6802T5E", "mfr": "UNI-ROYAL", "val": "68k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C23254", "mpn": "0603WAF8202T5E", "mfr": "UNI-ROYAL", "val": "82k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C23265", "mpn": "0603WAF9102T5E", "mfr": "UNI-ROYAL", "val": "91k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": False, "price": 0.004},
     {"lcsc": "C25803", "mpn": "0603WAF1003T5E", "mfr": "UNI-ROYAL", "val": "100k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C25811", "mpn": "0603WAF2003T5E", "mfr": "UNI-ROYAL", "val": "200k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
+    {"lcsc": "C23178", "mpn": "0603WAF4703T5E", "mfr": "UNI-ROYAL", "val": "470k", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.004},
     {"lcsc": "C22935", "mpn": "0603WAF1004T5E", "mfr": "UNI-ROYAL", "val": "1meg", "pkg": "0603", "tol": "1%", "rated_w": 0.1, "rated_v": 75.0, "basic_tier": True, "price": 0.005},
     # Verified 1206 (0.25W) resistors for SOA power derating upgrades
     {"lcsc": "C17903", "mpn": "1206W4F100JT5E", "mfr": "UNI-ROYAL", "val": "10", "pkg": "1206", "tol": "1%", "rated_w": 0.25, "rated_v": 200.0, "basic_tier": True, "price": 0.012},
@@ -51,10 +66,14 @@ LCSC_BASIC_CAPACITORS: list[dict[str, Any]] = [
     {"lcsc": "C1588", "mpn": "CL10B102KB8NNNC", "mfr": "Samsung", "val": "1n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 50.0, "basic_tier": True, "price": 0.008},
     {"lcsc": "C1589", "mpn": "CL10B103KB8NNNC", "mfr": "Samsung", "val": "10n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 50.0, "basic_tier": True, "price": 0.008},
     {"lcsc": "C57112", "mpn": "0603B103K500NT", "mfr": "FH", "val": "10n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 50.0, "basic_tier": True, "price": 0.006},
+    {"lcsc": "C21122", "mpn": "CL10B223KB8NNNC", "mfr": "Samsung", "val": "22n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 50.0, "basic_tier": True, "price": 0.008},
     {"lcsc": "C21117", "mpn": "CL10B333KB8NNNC", "mfr": "Samsung", "val": "33n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 50.0, "basic_tier": False, "price": 0.010},
     {"lcsc": "C1622", "mpn": "CL10B473KB8NNNC", "mfr": "Samsung", "val": "47n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 50.0, "basic_tier": False, "price": 0.011},
     {"lcsc": "C14663", "mpn": "CC0603KRX7R9BB104", "mfr": "Yageo", "val": "100n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 50.0, "basic_tier": True, "price": 0.008},
+    {"lcsc": "C21120", "mpn": "CL10B224KA8NNNC", "mfr": "Samsung", "val": "220n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 25.0, "basic_tier": True, "price": 0.012},
+    {"lcsc": "C1623", "mpn": "CL10B474KA8NNNC", "mfr": "Samsung", "val": "470n", "pkg": "0603", "tol": "10%", "dielectric": "X7R", "rated_v": 25.0, "basic_tier": True, "price": 0.015},
     {"lcsc": "C15849", "mpn": "CL10A105KB8NNNC", "mfr": "Samsung", "val": "1u", "pkg": "0603", "tol": "10%", "dielectric": "X5R", "rated_v": 50.0, "basic_tier": True, "price": 0.018},
+    {"lcsc": "C23630", "mpn": "CL10A225KO8NNNC", "mfr": "Samsung", "val": "2.2u", "pkg": "0603", "tol": "10%", "dielectric": "X5R", "rated_v": 16.0, "basic_tier": True, "price": 0.025},
     {"lcsc": "C19666", "mpn": "CL10A475KO8NNNC", "mfr": "Samsung", "val": "4.7u", "pkg": "0603", "tol": "10%", "dielectric": "X5R", "rated_v": 16.0, "basic_tier": True, "price": 0.032},
     {"lcsc": "C15850", "mpn": "CL21A106KAYNNNE", "mfr": "Samsung", "val": "10u", "pkg": "0805", "tol": "10%", "dielectric": "X5R", "rated_v": 25.0, "basic_tier": True, "price": 0.050},
     {"lcsc": "C45783", "mpn": "CL21A226MAQNNNE", "mfr": "Samsung", "val": "22u", "pkg": "0805", "tol": "20%", "dielectric": "X5R", "rated_v": 25.0, "basic_tier": True, "price": 0.095},

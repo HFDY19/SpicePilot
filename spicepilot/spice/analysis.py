@@ -482,11 +482,54 @@ def optimize_circuit_parameters(
         return loss
 
     x0 = np.array([math.log10(s["init"]) for s in specs], dtype=float)
+    n_dim = len(specs)
+    budget = max(8, min(int(max_evals), 80))
+
+    # P1-3.3: For >= 2D problems with sufficient budget, run deterministic LHS seed screening
+    # so coupled multi-parameter circuits (e.g. Sallen-Key) escape bad local minima.
+    best_x_start = x0.copy()
+    best_seed_loss = best_state["loss"]
+    lhs_budget = 0
+    if n_dim >= 2 and budget >= 20:
+        n_lhs = min(5, max(3, budget // 6))
+        rng = np.random.default_rng(42)
+        for k_idx in range(n_lhs):
+            cand_x = np.zeros(n_dim, dtype=float)
+            for d_idx, sp in enumerate(specs):
+                lo_l, hi_l = sp["log_min"], sp["log_max"]
+                frac = (k_idx + float(rng.uniform(0.15, 0.85))) / n_lhs
+                cand_x[d_idx] = lo_l + frac * (hi_l - lo_l)
+            l_val = _objective(cand_x)
+            lhs_budget += 1
+            if l_val < best_seed_loss:
+                best_seed_loss = l_val
+                best_x_start = cand_x.copy()
+
+    # Construct scale-independent explicit initial_simplex in log10 space (0.25~0.30 decade step)
+    # so Nelder-Mead never degenerates when log10(init) == 0 (e.g. R=1 Ohm) or overshoots at 100nF!
+    simplex = np.zeros((n_dim + 1, n_dim), dtype=float)
+    simplex[0] = best_x_start
+    for d_idx, sp in enumerate(specs):
+        vertex = best_x_start.copy()
+        span = max(sp["log_max"] - sp["log_min"], 0.05)
+        step = min(0.30, 0.28 * span)
+        if vertex[d_idx] + step <= sp["log_max"]:
+            vertex[d_idx] += step
+        else:
+            vertex[d_idx] = max(sp["log_min"], vertex[d_idx] - step)
+        simplex[d_idx + 1] = vertex
+
+    rem_fev = max(6, budget - lhs_budget)
     minimize(
         _objective,
-        x0,
+        best_x_start,
         method="Nelder-Mead",
-        options={"maxfev": max(8, min(int(max_evals), 80)), "xatol": 0.015, "fatol": 0.01},
+        options={
+            "initial_simplex": simplex,
+            "maxfev": rem_fev,
+            "xatol": 0.015,
+            "fatol": 0.01,
+        },
     )
 
     # Apply best updates; if E-series snapping is enabled, run STRICT in-bounds discrete neighborhood search (P0-4)!
@@ -531,7 +574,7 @@ def optimize_circuit_parameters(
                     b["max"] = float(rule["max"])
                 if "target" in rule and rule["target"] is not None and not b:
                     tgt = float(rule["target"])
-                    if "db" in mk.lower():
+                    if mk.lower().endswith("_db"):
                         b = {"min": tgt - 0.6, "max": tgt + 0.6}
                     else:
                         b = {"min": tgt * 0.92, "max": tgt * 1.08}
@@ -628,18 +671,21 @@ def optimize_circuit_parameters(
                     if c not in combos:
                         combos.append(c)
 
-        def _eval_discrete(upd: dict[str, str]) -> tuple[float, float, dict[str, str], str, SimulationResult, dict[str, Any]]:
+        def _eval_discrete(
+            upd: dict[str, str],
+        ) -> tuple[tuple[int, int, float], float, dict[str, str], str, SimulationResult, dict[str, Any]]:
             c_net, _ = update_netlist_values(netlist, updates=upd)
             sim = run_spice_simulation(c_net, dll_override=dll_override, bin_override=bin_override)
             if not sim.ok:
-                return 1e6, 1e6, upd, c_net, sim, {}
+                return (1, 999, 1e6), 1e6, upd, c_net, sim, {}
             m = extract_metrics(sim, output_node=output_node, input_node=input_node)
-            raw_loss = _compute_loss(m.get("primary", {}))
-            rank_loss = raw_loss
+            primary = m.get("primary", {})
+            raw_loss = _compute_loss(primary)
+            passed_spec, _ = _check_spec_pass(primary)
+            non_basic_cnt = 0
             if prefer_lcsc_basic:
                 from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
 
-                non_basic_cnt = 0
                 for p_name, p_val in upd.items():
                     kind = p_name[0].upper()
                     if kind in ("R", "C", "L"):
@@ -652,8 +698,10 @@ def optimize_circuit_parameters(
                         )
                         if not (lm.get("basic_library") and lm.get("exact_match")):
                             non_basic_cnt += 1
-                rank_loss = raw_loss + non_basic_cnt * 0.50
-            return rank_loss, raw_loss, upd, c_net, sim, m
+            # P1-3.1 Lexicographic ranking: passing ALL spec_bounds ALWAYS strictly beats
+            # non-passing candidates; among passing candidates, prefer fewer non-basic parts!
+            rank_key = (0 if passed_spec else 1, non_basic_cnt if passed_spec else 0, raw_loss)
+            return rank_key, raw_loss, upd, c_net, sim, m
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             disc_results = list(pool.map(_eval_discrete, combos))

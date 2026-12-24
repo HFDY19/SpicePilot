@@ -662,5 +662,279 @@ def test_audit_p0_1_through_p0_5_and_p1_regressions() -> None:
     assert p_rng_g["spec_bounds"]["dc_gain_db"] == {"min": 19.8, "max": 20.2}
 
 
+def test_adversarial_audit_probes_1_through_12(monkeypatch, tmp_path: Path) -> None:
+    """Lock in all 12 adversarial audit probes (P0/P1/P2) as deterministic ngspice regressions."""
+    import copy
+    import numpy as np
+    import spicepilot.mcp_server as ms
+    from spicepilot.spice._dll_worker import _select_minmax_indices
+    from spicepilot.spice.analysis import optimize_circuit_parameters
+    from spicepilot.spice.boundary_rca import _perturb_active_device_model, search_failure_boundaries
+    from spicepilot.spice.lceda_topology import infer_goal_plan
+    from spicepilot.spice.lcsc_basic_lib import match_lcsc_basic_part
+    from spicepilot.spice.model_library import MODEL_LIBRARY
+    from spicepilot.spice.parser import parse_netlist
+    from spicepilot.spice.pcb_parasitics import compare_pre_post_layout, inject_pcb_parasitics
+    from spicepilot.spice.soa_stress import run_soa_derating_check
+    from spicepilot.tools.registry import SpiceToolRuntime
+
+    # Probe 1 (P0-1.2): Single-supply 30 dB LM358_5P adaptive DC bias (no rail saturation death)
+    c2 = load_lceda_file(LCEDA_DIR / "case2_lm358_amp_sch.json")
+    c2_hi = copy.deepcopy(c2)
+    for comp in c2_hi["components"]:
+        if comp["designator"] == "Rf":
+            comp["value"] = "300k"
+        elif comp["designator"] == "Rg":
+            comp["value"] = "10k"
+    conv1 = topology_to_spice(c2_hi, goal="直流增益 30 dB")
+    sim1 = run_spice_simulation(conv1["spice_netlist"])
+    assert sim1.ok is True
+    m1 = extract_metrics(sim1, output_node=conv1["output_node"], input_node=conv1["input_node"])["primary"]
+    assert 29.3 <= m1["dc_gain_db"] <= 30.2
+
+    # Probe 3 (P0-2.2): Multi-unit dual op-amp U1 placed as two entries, only Unit 1 has VCC/GND
+    topo3 = {
+        "document_name": "dual_opamp_probe3",
+        "components": [
+            {
+                "primitiveId": "p_u1a",
+                "designator": "U1",
+                "value": "LM358",
+                "pins": [
+                    {"pinNumber": "3", "pinName": "IN+", "net": "VIN"},
+                    {"pinNumber": "2", "pinName": "IN-", "net": "VOUT1"},
+                    {"pinNumber": "1", "pinName": "OUT", "net": "VOUT1"},
+                    {"pinNumber": "8", "pinName": "VCC", "net": "+5V"},
+                    {"pinNumber": "4", "pinName": "GND", "net": "GND"},
+                ],
+            },
+            {
+                "primitiveId": "p_u1b",
+                "designator": "U1",
+                "value": "LM358",
+                "pins": [
+                    {"pinNumber": "5", "pinName": "IN+", "net": "VOUT1"},
+                    {"pinNumber": "6", "pinName": "IN-", "net": "VOUT"},
+                    {"pinNumber": "7", "pinName": "OUT", "net": "VOUT"},
+                ],
+            },
+            {
+                "primitiveId": "p_rl",
+                "designator": "Rload",
+                "value": "10k",
+                "pins": [
+                    {"pinNumber": "1", "pinName": "1", "net": "VOUT"},
+                    {"pinNumber": "2", "pinName": "2", "net": "GND"},
+                ],
+            },
+        ],
+    }
+    conv3 = topology_to_spice(topo3, goal="直流增益 0 dB")
+    xlines = [ln for ln in conv3["spice_netlist"].splitlines() if ln.startswith("XU1")]
+    assert len(xlines) == 2 and xlines[0].split()[0] != xlines[1].split()[0]
+    assert all("LM358_5P" in ln and "pos5v" in ln for ln in xlines)
+    sim3 = run_spice_simulation(conv3["spice_netlist"])
+    assert sim3.ok is True
+    assert -0.2 <= extract_metrics(sim3, output_node="vout", input_node="vin")["primary"]["dc_gain_db"] <= 0.2
+
+    # Probe 4 (P0-2.3): F1 fuse, RV1 pot, BAV99 dual diode, SOT-23 MOSFET numeric pins, AVCC/+3V3_MCU rails
+    topo4 = {
+        "document_name": "probe4_parts_and_rails",
+        "components": [
+            {"primitiveId": "pf1", "designator": "F1", "value": "500mA", "pins": [{"pinNumber": "1", "net": "AVCC"}, {"pinNumber": "2", "net": "AVCC_FUSED"}]},
+            {
+                "primitiveId": "pu1",
+                "designator": "U1",
+                "value": "LM358",
+                "pins": [
+                    {"pinNumber": "3", "pinName": "IN+", "net": "SIG"},
+                    {"pinNumber": "2", "pinName": "IN-", "net": "VOUT"},
+                    {"pinNumber": "1", "pinName": "OUT", "net": "VOUT"},
+                    {"pinNumber": "8", "pinName": "VCC", "net": "AVCC_FUSED"},
+                    {"pinNumber": "4", "pinName": "GND", "net": "GND"},
+                ],
+            },
+            {"primitiveId": "pr1", "designator": "R1", "value": "10k", "pins": [{"pinNumber": "1", "net": "+3V3_MCU"}, {"pinNumber": "2", "net": "VOUT"}]},
+            {"primitiveId": "prv1", "designator": "RV1", "value": "10k", "pins": [{"pinNumber": "1", "net": "SIG"}, {"pinNumber": "2", "net": "MID"}, {"pinNumber": "3", "net": "GND"}]},
+            {"primitiveId": "pd1", "designator": "D1", "value": "BAV99", "pins": [{"pinNumber": "1", "net": "GND"}, {"pinNumber": "2", "net": "AVCC_FUSED"}, {"pinNumber": "3", "net": "SIG"}]},
+            {"primitiveId": "pm1", "designator": "M1", "value": "2N7002", "pins": [{"pinNumber": "1", "pinName": "1", "net": "MID"}, {"pinNumber": "2", "pinName": "2", "net": "GND"}, {"pinNumber": "3", "pinName": "3", "net": "VOUT"}]},
+        ],
+    }
+    conv4 = topology_to_spice(topo4, goal="带宽 100 kHz")
+    assert conv4["input_node"] == "sig"
+    assert "avcc" in conv4["power_rails"] and "pos3v3_mcu" in conv4["power_rails"]
+    assert "Vpwr_avcc_fused" not in conv4["spice_netlist"]  # Don't short across F1!
+    assert "R_F1 avcc avcc_fused 50m" in conv4["spice_netlist"]
+    assert "R_RV1_a " in conv4["spice_netlist"] and "R_RV1_b " in conv4["spice_netlist"]
+    assert "D1_1 " in conv4["spice_netlist"] and "D1_2 " in conv4["spice_netlist"]
+    assert "M1 vout mid 0 0 2N7002" in conv4["spice_netlist"]
+
+    # Probe 5 (P0-2.1 + P1-2.5): Multi-sheet .epro unnamed nets isolated + .edev -> .esym + native PIN leading flags
+    esym_r = "\n".join([
+        json.dumps(["PIN", "ep1", 1, 1, -10, 0, 10, 0]),
+        json.dumps(["ATTR", "ea1", "ep1", "NUMBER", "1"]),
+        json.dumps(["PIN", "ep2", 1, 1, 10, 0, 10, 180]),
+        json.dumps(["ATTR", "ea2", "ep2", "NUMBER", "2"]),
+    ])
+    edev_r = json.dumps({"uuid": "dev_res_uuid", "symbolUuid": "sym_res_uuid"})
+    s1 = "\n".join([
+        json.dumps(["COMPONENT", "c1", "dev_res_uuid", 110, 100, 0, 0]),
+        json.dumps(["ATTR", "a1", "c1", "Designator", "R1"]),
+        json.dumps(["ATTR", "a2", "c1", "Value", "1k"]),
+        json.dumps(["COMPONENT", "c2", {"designator": "R2", "value": "1k"}]),
+        json.dumps(["PIN", "p3", "c2", 1, 0, 120, 100, "1", "1"]),
+        json.dumps(["PIN", "p4", "c2", 1, 0, 200, 100, "2", "2"]),
+        json.dumps(["NETFLAG", "nf1", "VIN", 100, 100]),
+        json.dumps(["NETFLAG", "nf2", "GND", 200, 100]),
+    ])
+    s2 = "\n".join([
+        json.dumps(["COMPONENT", "c3", {"designator": "R3", "value": "10k"}]),
+        json.dumps(["PIN", "p5", "c3", 1, 0, 100, 100, "1", "1"]),
+        json.dumps(["PIN", "p6", "c3", 1, 0, 200, 100, "2", "2"]),
+        json.dumps(["COMPONENT", "c4", {"designator": "C1", "value": "100n"}]),
+        json.dumps(["PIN", "p7", "c4", 1, 0, 200, 100, "1", "1"]),
+        json.dumps(["PIN", "p8", "c4", 1, 0, 300, 100, "2", "2"]),
+        json.dumps(["NETFLAG", "nf3", "+12V", 100, 100]),
+        json.dumps(["NETFLAG", "nf4", "GND", 300, 100]),
+    ])
+    epro5 = tmp_path / "multisheet_edev.epro"
+    with zipfile.ZipFile(epro5, "w") as zf:
+        zf.writestr("SYMBOL/sym_res_uuid.esym", esym_r)
+        zf.writestr("DEVICE/dev_res_uuid.edev", edev_r)
+        zf.writestr("SHEET/1/s1.esch", s1)
+        zf.writestr("SHEET/2/s2.esch", s2)
+    t5 = load_lceda_file(epro5)
+    r5 = topology_to_spice(t5)
+    assert "s1_n_1" in r5["spice_netlist"] and "s2_n_1" in r5["spice_netlist"]
+    assert "R1 vin s1_n_1 1k" in r5["spice_netlist"]
+
+    # Probe 6 (P0-1.1): 5-pin Op-Amp zero integrator windup + supply-rail current mirroring
+    p6 = (
+        "* Probe 6 anti-windup\n"
+        "Vcc vcc 0 DC 5\nVin in 0 PULSE(0.5 0.1 200u 1u 1u 1m 2m)\n"
+        "Rf out fb 90k\nRg fb 0 10k\nRload out 0 10k\n"
+        "Xu1 in fb vcc 0 out LM358_5P\n.tran 1u 1.2m\n"
+        + MODEL_LIBRARY["LM358_5P"]["spice"]
+        + "\n.end\n"
+    )
+    s6 = run_spice_simulation(p6)
+    assert s6.ok is True
+    t6 = s6.plots["tran1"]["time"]
+    vo6 = s6.plots["tran1"]["out"]
+    ivcc6 = -s6.plots["tran1"]["vcc#branch"]
+    assert 3.38 <= float(np.interp(180e-6, t6, vo6)) <= 3.55
+    assert 0.94 <= float(np.interp(250e-6, t6, vo6)) <= 1.06
+    assert 0.94 <= float(np.interp(1150e-6, t6, vo6)) <= 1.06
+    assert float(np.interp(500e-6, t6, ivcc6)) > 0.55e-3
+
+    # Probe 7 (P1-1.4): RC Highpass peaking_db ≈ 0.0 dB
+    p7 = "* HP\nVin in 0 AC 1\nC1 in out 100n\nR1 out 0 1.6k\n.ac dec 40 1 1meg\n.end\n"
+    m7 = extract_metrics(run_spice_simulation(p7), output_node="out", input_node="in")["primary"]
+    assert m7["filter_type"] == "highpass" and abs(m7["peaking_db"]) < 0.05
+
+    # Probe 8 (P0-1.3): Pure 1kHz sine .tran 2u 3m -> mean≈0, f0≈1000Hz, THD<0.5%
+    p8 = "* Pure sine\nVin out 0 SIN(0 1.0 1k)\nR1 out 0 1k\n.tran 2u 3m\n.end\n"
+    m8 = extract_metrics(run_spice_simulation(p8), output_node="out")["primary"]
+    assert abs(m8["v_steady_mean_v"]) < 0.01
+    assert 990.0 <= m8["fundamental_hz"] <= 1010.0
+    assert m8["thd_pct"] < 0.5
+
+    # Probe 9 (P1-3.1): prefer_lcsc_basic=True MUST NEVER discard passing solution for failing basic part
+    rc_net = (ROOT / "examples" / "rc_lowpass.cir").read_text(encoding="utf-8")
+    opt9 = optimize_circuit_parameters(
+        rc_net,
+        tunable_params=[{"name": "R1", "min": "500", "max": "5k"}],
+        objectives={"f_3db_hz": {"target": 1000.0, "weight": 2.0}},
+        spec_bounds={"f_3db_hz": {"min": 970.0, "max": 1030.0}},
+        output_node="out",
+        input_node="in",
+        snap_e_series="E24",
+        prefer_lcsc_basic=True,
+    )
+    assert opt9["nominal_passed"] is True and opt9["can_auto_apply"] is True
+    assert 970.0 <= opt9["final_metrics"]["f_3db_hz"] <= 1030.0
+
+    # Probe 10 (P1-3.2): Analysis-scoped infer_goal_plan + bandpass/THD/undershoot + needs_user_confirmation
+    tr_net = "* tr\nVin in 0 SIN(0 1 1k)\nR1 in out 1k\nC1 out 0 100n\n.tran 1u 5m\n.end\n"
+    g10a = infer_goal_plan(rc_net, "将放大器增益调至 20 dB，输出在 5V 单电源下工作")
+    assert "dc_gain_db" in g10a["spec_bounds"] and "v_steady_mean_v" not in g10a["spec_bounds"]
+    g10b = infer_goal_plan(rc_net, "带通滤波器中心频率 10 kHz，带宽 2 kHz")
+    assert "center_freq_hz" in g10b["spec_bounds"] and "bandwidth_hz" in g10b["spec_bounds"]
+    assert "f_3db_hz" not in g10b["spec_bounds"]
+    g10c = infer_goal_plan(tr_net, "使总谐波失真 THD 小于 1%，下冲小于 5%")
+    assert g10c["spec_bounds"]["thd_pct"] == {"max": 1.0}
+    assert g10c["spec_bounds"]["undershoot_pct"] == {"max": 5.0}
+    g10d = infer_goal_plan(tr_net, "要求输入阻抗大于 500 Ω")
+    assert g10d["needs_user_confirmation"] is True and g10d["spec_bounds"] == {}
+
+    # Probe 11 (P2-2.7): SPICE '+' continuation lines & bare numeric DC source 'Vcc vcc 0 5'
+    p11 = (
+        "* Probe 11\n.param RVAL=1.6k\n+ CVAL=100n\nVcc vcc 0 5\nVin in 0 AC 1\n"
+        "R1 in out 1.6k\nC1 out 0 100n\nD1 out 0 MYD\n"
+        ".model MYD D(IS=2.5n\n+ RS=0.5 N=1.7)\n.ac dec 20 10 1meg\n.end\n"
+    )
+    assert parse_netlist(p11).params == {"RVAL": "1.6k", "CVAL": "100n"}
+    p11_pert, _ = _perturb_active_device_model(p11, "D1", "D", "MYD", 1.2)
+    assert p11_pert is not None and "MYD_pert_D1" in p11_pert
+    b11 = search_failure_boundaries(p11, {"f_3db_hz": {"min": 800, "max": 1200}}, output_node="out", input_node="in")
+    assert b11["supply_line"]["found"] is True and b11["supply_line"]["nominal_v"] == 5.0
+    assert run_soa_derating_check(p11)["overall_status"] != "INFO_AC_ONLY"
+
+    # Probe 12 (P2-2.6): PCB parasitics normalizes '+5V'->'pos5v' and rejects absent nets
+    p12 = "* Probe 12\nVpwr pos5v 0 DC 5\nR1 pos5v out 1k\nRload out 0 1k\n.op\n.end\n"
+    _, info12 = inject_pcb_parasitics(p12, [{"net": "+5V", "length_mm": 20, "width_mm": 0.25, "vias": 1}], output_node="out")
+    assert info12[0]["injected"] is True and info12[0]["net"] == "pos5v"
+    assert compare_pre_post_layout(p12, [{"net": "NO_SUCH_NET", "length_mm": 20}], output_node="out")["ok"] is False
+
+    # P1-1.5 MOSFET SOA thermal check + P2-1.6 Min-Max decimation + P2-3.4 strict status + Security + Expanded LCSC
+    p_mos = "* MOS\nVdd dd 0 DC 12\nVg g 0 DC 3.5\nRload dd d 5\nM1 d g 0 0 2N7002\n.model 2N7002 NMOS(LEVEL=1 VTO=1.6 KP=0.5 RD=0.5 RS=0.5)\n.op\n.end\n"
+    m1_soa = next(it for it in run_soa_derating_check(p_mos)["items"] if it["designator"] == "M1")
+    assert m1_soa["p_avg_w"] > 0.25 and m1_soa["status"] == "FAIL"
+
+    spike_sig = [0.0] * 40000
+    spike_sig[15432] = 24.5
+    spike_sig[28765] = -7.2
+    mm_idx = _select_minmax_indices(40000, [spike_sig], max_points=20000)
+    assert max(spike_sig[i] for i in mm_idx) == 24.5 and min(spike_sig[i] for i in mm_idx) == -7.2
+
+    # Strict Agent/MCP propagation: infeasible tight range does NOT silently overwrite working netlist
+    rt = SpiceToolRuntime(initial_netlist=rc_net)
+    rt_res = rt.execute(
+        "optimize_parameters",
+        {
+            "tunable_params": [{"name": "R1", "min": "5k", "max": "5.2k"}],
+            "objectives": {"f_3db_hz": {"target": 2000.0}},
+            "spec_bounds": {"f_3db_hz": {"min": 1840.0, "max": 2160.0}},
+            "output_node": "out",
+            "max_evals": 10,
+        },
+    )
+    assert rt_res["nominal_passed"] is False and rt_res["applied_to_working_netlist"] is False
+    assert rt.current_netlist == rc_net
+
+    mcp_opt = json.loads(
+        ms.spice_optimize(
+            rc_net,
+            json.dumps([{"name": "R1", "min": "5k", "max": "5.2k"}]),
+            json.dumps({"f_3db_hz": {"target": 2000.0}}),
+            spec_bounds_json=json.dumps({"f_3db_hz": {"min": 1840.0, "max": 2160.0}}),
+            max_evals=10,
+        )
+    )
+    assert mcp_opt["nominal_passed"] is False and mcp_opt["can_auto_apply"] is False
+
+    # Expanded web-verified LCSC Basic catalog
+    assert match_lcsc_basic_part("R", "470")["lcsc_part"] == "C23179"
+    assert match_lcsc_basic_part("R", "33k")["lcsc_part"] == "C4216"
+    assert match_lcsc_basic_part("C", "22n")["lcsc_part"] == "C21122"
+
+    # Security: file:// Origin & /api/lceda/export-project require token when SPICEPILOT_BRIDGE_TOKEN set
+    monkeypatch.setenv("SPICEPILOT_BRIDGE_TOKEN", "strict-tok-777")
+    client = TestClient(app)
+    assert client.get("/api/status", headers={"Origin": "file:///C:/evil.html"}).status_code == 403
+    assert client.post("/api/lceda/export-project", json={"project_name": "x", "initial_netlist": rc_net, "final_netlist": rc_net, "goal": "g"}).status_code == 401
+
+
+
 
 

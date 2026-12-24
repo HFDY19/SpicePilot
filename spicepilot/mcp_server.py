@@ -11,6 +11,7 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
+from spicepilot.config import load_config
 from spicepilot.spice.analysis import (
     optimize_circuit_parameters,
     run_monte_carlo,
@@ -49,10 +50,17 @@ mcp = _MCPServer(
 )
 
 
+def _engine_overrides() -> tuple[str, str]:
+    """Load configured NGSPICE_DLL_PATH / NGSPICE_BIN_PATH overrides from .env / environment."""
+    cfg = load_config()
+    return cfg.ngspice_dll_path, cfg.ngspice_bin_path
+
+
 @mcp.tool()
 def spice_engine_status() -> str:
     """Detect available ngspice backend (LCEDA Pro ngspice.dll or ngspice CLI)."""
-    info = detect_ngspice_engine()
+    dll_ov, bin_ov = _engine_overrides()
+    info = detect_ngspice_engine(dll_override=dll_ov, bin_override=bin_ov)
     return json.dumps(
         {"backend": info.backend, "path": info.path, "source": info.source},
         ensure_ascii=False,
@@ -75,9 +83,12 @@ def spice_simulate(
     save_plot_path: str = "",
 ) -> str:
     """Run real ngspice AC/Transient/OP simulation and extract quantitative circuit metrics."""
+    dll_ov, bin_ov = _engine_overrides()
     sim = run_spice_simulation(
         netlist=netlist,
         analysis_override=analysis_override or None,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
     )
     metrics = extract_metrics(
         sim,
@@ -153,6 +164,7 @@ def spice_monte_carlo(
                 ensure_ascii=False,
             )
 
+    dll_ov, bin_ov = _engine_overrides()
     res = run_monte_carlo(
         netlist=netlist,
         output_node=output_node or "out",
@@ -162,6 +174,8 @@ def spice_monte_carlo(
         c_tol_pct=c_tol_pct,
         l_tol_pct=l_tol_pct,
         spec_bounds=spec_bounds,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
     )
     if not res.get("ok"):
         return json.dumps(res, ensure_ascii=False)
@@ -199,6 +213,7 @@ def spice_parameter_sweep(
 ) -> str:
     """Run a 1D parameter sweep over a component or .param and compute normalized sensitivities."""
     values = [v.strip() for v in values_csv.split(",") if v.strip()] if values_csv.strip() else None
+    dll_ov, bin_ov = _engine_overrides()
     res = run_parameter_sweep(
         netlist=netlist,
         target=target,
@@ -209,6 +224,8 @@ def spice_parameter_sweep(
         scale=scale,
         output_node=output_node or "out",
         input_node=input_node or None,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
     )
     if not res.get("ok"):
         return json.dumps(res, ensure_ascii=False)
@@ -241,6 +258,8 @@ def spice_optimize(
     input_node: str = "",
     snap_e_series: str = "E24",
     max_evals: int = 30,
+    spec_bounds_json: str = "",
+    prefer_lcsc_basic: bool = True,
 ) -> str:
     """Run SciPy Nelder-Mead + ngspice numerical optimization with optional E-series snapping."""
     try:
@@ -257,21 +276,42 @@ def spice_optimize(
             {"ok": False, "error": f"Invalid objectives_json: {exc}"},
             ensure_ascii=False,
         )
+    spec_bounds: dict[str, dict[str, float]] | None = None
+    if spec_bounds_json.strip():
+        try:
+            spec_bounds = json.loads(spec_bounds_json)
+        except json.JSONDecodeError as exc:
+            return json.dumps(
+                {"ok": False, "error": f"Invalid spec_bounds_json: {exc}"},
+                ensure_ascii=False,
+            )
 
+    dll_ov, bin_ov = _engine_overrides()
     res = optimize_circuit_parameters(
         netlist=netlist,
         tunable_params=tunable_params,
         objectives=objectives,
+        spec_bounds=spec_bounds,
         output_node=output_node or "out",
         input_node=input_node or None,
         snap_e_series=snap_e_series,
+        prefer_lcsc_basic=prefer_lcsc_basic,
         max_evals=max_evals,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
     )
     if not res.get("ok"):
         return json.dumps(res, ensure_ascii=False)
 
     payload = {
         "ok": True,
+        "simulation_ok": res.get("simulation_ok", True),
+        "params_valid": res.get("params_valid", True),
+        "feasible": res.get("feasible", True),
+        "nominal_passed": res.get("nominal_passed", False),
+        "can_auto_apply": res.get("can_auto_apply", False),
+        "spec_failures": res.get("spec_failures", []),
+        "infeasible_reason": res.get("infeasible_reason", ""),
         "evaluations": res["evaluations"],
         "snap_e_series": res["snap_e_series"],
         "baseline_loss": res["baseline_loss"],
@@ -280,6 +320,7 @@ def spice_optimize(
         "final_metrics": res["final_metrics"],
         "continuous_optimum": res["continuous_optimum"],
         "changes": res["changes"],
+        "lcsc_recommendations": res.get("lcsc_recommendations", []),
         "final_netlist": res["final_netlist"],
     }
     return json.dumps(payload, ensure_ascii=False)
@@ -357,6 +398,7 @@ def spice_boundary_rca(
         spec_bounds = json.loads(spec_bounds_json)
     except json.JSONDecodeError as exc:
         return json.dumps({"ok": False, "error": f"Invalid spec_bounds_json: {exc}"}, ensure_ascii=False)
+    dll_ov, bin_ov = _engine_overrides()
     bounds = search_failure_boundaries(
         netlist=netlist,
         spec_bounds=spec_bounds,
@@ -365,6 +407,8 @@ def spice_boundary_rca(
         r_tol_pct=r_tol_pct,
         c_tol_pct=c_tol_pct,
         l_tol_pct=l_tol_pct,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
     )
     if not bounds.get("ok"):
         return json.dumps(bounds, ensure_ascii=False)
@@ -383,6 +427,7 @@ def spice_export_reproducible(
     output_dir: str = "runs",
 ) -> str:
     """Export a self-contained reproducible simulation project folder & ZIP archive with waveforms, BOM ECO, and reproduce.py."""
+    dll_ov, bin_ov = _engine_overrides()
     res = export_reproducible_project(
         output_dir=Path(output_dir),
         project_name=project_name,
@@ -391,6 +436,8 @@ def spice_export_reproducible(
         goal=goal,
         output_node=output_node or "out",
         input_node=input_node or None,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
     )
     return json.dumps(res, ensure_ascii=False)
 
@@ -402,10 +449,13 @@ def spice_soa_check(
     max_p_ratio: float = 0.50,
 ) -> str:
     """Run hardware SOA electrical/thermal derating check (voltage, power, inductor Isat, diode/LDO dissipation, MLCC DC bias)."""
+    dll_ov, bin_ov = _engine_overrides()
     res = run_soa_derating_check(
         netlist=netlist,
         max_v_ratio=max_v_ratio,
         max_p_ratio=max_p_ratio,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
     )
     return json.dumps(res, ensure_ascii=False)
 
@@ -462,7 +512,14 @@ def spice_synthesize_model(
         specs = json.loads(specs_json) if specs_json else {}
     except json.JSONDecodeError as exc:
         return json.dumps({"ok": False, "error": f"Invalid specs_json: {exc}"}, ensure_ascii=False)
-    res = synthesize_datasheet_model(part_name=model_name, category=category, specs=specs)
+    dll_ov, bin_ov = _engine_overrides()
+    res = synthesize_datasheet_model(
+        part_name=model_name,
+        category=category,
+        specs=specs,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
+    )
     return json.dumps(res, ensure_ascii=False)
 
 
@@ -478,11 +535,14 @@ def spice_pcb_parasitics(
         trace_specs = json.loads(trace_specs_json)
     except json.JSONDecodeError as exc:
         return json.dumps({"ok": False, "error": f"Invalid trace_specs_json: {exc}"}, ensure_ascii=False)
+    dll_ov, bin_ov = _engine_overrides()
     res = compare_pre_post_layout(
         netlist=netlist,
         trace_specs=trace_specs,
         output_node=output_node or "out",
         input_node=input_node or None,
+        dll_override=dll_ov,
+        bin_override=bin_ov,
     )
     return json.dumps(res, ensure_ascii=False)
 

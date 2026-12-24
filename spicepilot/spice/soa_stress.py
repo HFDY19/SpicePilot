@@ -95,6 +95,14 @@ def _is_pure_ac_no_dc_bias(summary: Any, plot_vecs: dict[str, np.ndarray], has_t
                         return False
                 except ValueError:
                     pass
+            # Also detect shorthand SPICE DC sources without 'DC' keyword (e.g. 'Vcc vcc 0 5')
+            first_tok = c.value.split()[0] if c.value.split() else ""
+            if first_tok and not re.match(r"^(?:AC|DC|PULSE|SIN|PWL|EXP|SFFM)", first_tok, re.IGNORECASE):
+                try:
+                    if abs(parse_eng_value(first_tok)) > 1e-6:
+                        return False
+                except ValueError:
+                    pass
     max_v = 0.0
     for k, arr in plot_vecs.items():
         if k.endswith("#branch") or k.startswith("i("):
@@ -215,13 +223,24 @@ def run_soa_derating_check(
             continue
         if len(comp.nodes) < 2:
             continue
-        # Only inspect X subcircuits when they look like power LDO/regulators
+        # Inspect X subcircuits for both LDO/regulators AND 5-pin rail-aware op-amps
+        is_x_ldo = False
+        is_x_opamp_5p = False
         if comp.kind == "X":
             model_tok = comp.value.split()[-1].upper() if comp.value else ""
-            if not re.search(r"(?:AMS1117|LM1117|XC6206|ME6211|LM78|LDO|REG)", model_tok):
+            is_x_ldo = bool(re.search(r"(?:AMS1117|LM1117|XC6206|ME6211|LM78|LDO|REG)", model_tok))
+            is_x_opamp_5p = len(comp.nodes) == 5 and (
+                model_tok.endswith("_5P")
+                or bool(re.search(r"(?:LM358|LMV358|TL072|NE5532|OPA2134|OPAMP)", model_tok))
+            )
+            if not (is_x_ldo or is_x_opamp_5p):
                 continue
 
-        if comp.kind == "X" and len(comp.nodes) >= 3:
+        if comp.kind == "X" and is_x_opamp_5p:
+            # 5-pin Op-Amp supply span V(vcc) - V(vee)
+            v1 = _get_node_waveform(plot_vecs, comp.nodes[2], n_pts)
+            v2 = _get_node_waveform(plot_vecs, comp.nodes[3], n_pts)
+        elif comp.kind == "X" and len(comp.nodes) >= 3:
             v1 = _get_node_waveform(plot_vecs, comp.nodes[0], n_pts)
             v2 = _get_node_waveform(plot_vecs, comp.nodes[2], n_pts)
         elif comp.kind in ("M", "Q") and len(comp.nodes) >= 3:
@@ -371,6 +390,49 @@ def run_soa_derating_check(
                 status = "WARNING"
                 diag = f"二极管导通功耗超出 {int(max_p_ratio*100)}% 降额（稳态 {p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW）"
 
+        elif not pure_ac_only and comp.kind == "X" and is_x_opamp_5p:
+            # 5-pin Op-Amp thermal dissipation: V_supply * Iq + |V_rail - V_out| * I_load
+            vcc_w = _get_node_waveform(plot_vecs, comp.nodes[2], n_pts)
+            vee_w = _get_node_waveform(plot_vecs, comp.nodes[3], n_pts)
+            vout_w = _get_node_waveform(plot_vecs, comp.nodes[4], n_pts)
+            out_nd = comp.nodes[4].strip().lower()
+            i_load = np.zeros(n_pts, dtype=float)
+            for peer in node_comps.get(out_nd, []):
+                if peer.kind == "R" and len(peer.nodes) >= 2:
+                    try:
+                        rv = parse_eng_value(peer.value.split()[0])
+                        if rv > 0:
+                            pa_n = peer.nodes[0].strip().lower()
+                            pb_n = peer.nodes[1].strip().lower()
+                            va_w = _get_node_waveform(plot_vecs, pa_n, n_pts)
+                            vb_w = _get_node_waveform(plot_vecs, pb_n, n_pts)
+                            # Positive = leaving op-amp output pin into peer resistor
+                            i_out_peer = (va_w - vb_w) / rv if pa_n == out_nd else (vb_w - va_w) / rv
+                            i_load += i_out_peer
+                    except ValueError:
+                        pass
+            v_sup = np.maximum(0.0, vcc_w - vee_w)
+            p_out_stage = np.where(
+                i_load >= 0.0,
+                np.maximum(0.0, vcc_w - vout_w) * i_load,
+                np.maximum(0.0, vout_w - vee_w) * (-i_load),
+            )
+            p_inst = v_sup * 1e-3 + p_out_stage
+            i_peak = float(np.max(np.abs(i_load)))
+            i_rms = _steady_rms(np.abs(i_load))
+            p_avg = _steady_mean(p_inst)
+            p_rated = 0.5
+            rating_source = "estimated_default"
+            p_ratio = p_avg / p_rated if p_rated > 0 else 0.0
+            if p_ratio > 1.0:
+                status = "FAIL"
+                diag = f"运放输出级热过载！稳态功耗 {p_avg*1000:.1f} mW 超过 SOIC-8 估算额定 {p_rated*1000:.0f} mW"
+            elif p_ratio > max_p_ratio:
+                status = "WARNING"
+                diag = f"运放输出级功耗偏高（{p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW），建议增大负载电阻"
+            else:
+                diag = f"运放输出电流与功耗在安全范围内（Iout_pk={i_peak*1000:.1f}mA, P={p_avg*1000:.1f}mW）"
+
         elif not pure_ac_only and comp.kind == "X":
             # Power LDO thermal dissipation: (Vin - Vout) * I_load
             out_nd = comp.nodes[2].strip().lower()
@@ -399,12 +461,76 @@ def run_soa_derating_check(
         elif not pure_ac_only and comp.kind in ("M", "Q"):
             v_rated, rating_source = _infer_rated_voltage(raw_val_full, mpn, comp.kind)
             v_ratio = v_peak / v_rated if v_rated > 0 else 0.0
+
+            # P1-1.5: Compute MOSFET/BJT drain/collector current via direct branch or KCL on D/C or S/E node
+            i_dev = _get_branch_current(plot_vecs, comp.name)
+            if i_dev is None and len(comp.nodes) >= 3:
+                for term_nd in (comp.nodes[0].strip().lower(), comp.nodes[2].strip().lower()):
+                    if term_nd in ("0", "gnd"):
+                        continue
+                    peers = [p for p in node_comps.get(term_nd, []) if p.name != comp.name]
+                    if not peers:
+                        continue
+                    kcl_i = np.zeros(n_pts, dtype=float)
+                    resolved_all = True
+                    for peer in peers:
+                        if peer.kind == "R" and len(peer.nodes) >= 2:
+                            try:
+                                rv = parse_eng_value(peer.value.split()[0])
+                                if rv > 0:
+                                    pa_n = peer.nodes[0].strip().lower()
+                                    pb_n = peer.nodes[1].strip().lower()
+                                    va_w = _get_node_waveform(plot_vecs, pa_n, n_pts)
+                                    vb_w = _get_node_waveform(plot_vecs, pb_n, n_pts)
+                                    # Current flowing INTO term_nd from peer
+                                    i_in = (vb_w - va_w) / rv if pa_n == term_nd else (va_w - vb_w) / rv
+                                    kcl_i += i_in
+                                    continue
+                            except ValueError:
+                                pass
+                        elif peer.kind == "L" and peer.name.upper() in inductor_currents:
+                            kcl_i += np.abs(inductor_currents[peer.name.upper()])
+                            continue
+                        elif peer.kind == "V":
+                            vb = _get_branch_current(plot_vecs, peer.name)
+                            if vb is not None and len(vb) == n_pts:
+                                kcl_i += np.abs(vb)
+                                continue
+                        resolved_all = False
+                        break
+                    if resolved_all:
+                        i_dev = np.abs(kcl_i)
+                        break
+
+            pkg_txt = f"{raw_val_full} {mpn}".upper()
+            if any(k in pkg_txt for k in ("TO-220", "TO220", "DPAK", "TO-252", "D2PAK", "IRF")):
+                p_rated = 2.0
+            elif any(k in pkg_txt for k in ("SOT-223", "SOP-8", "SOIC-8", "DFN")):
+                p_rated = 1.0
+            else:
+                p_rated = 0.25
+
+            if i_dev is not None:
+                i_abs = np.abs(i_dev)
+                i_peak = float(np.max(i_abs))
+                i_rms = _steady_rms(i_abs)
+                p_avg = _steady_mean(np.abs(vdiff) * i_abs)
+                p_ratio = p_avg / p_rated if p_rated > 0 else 0.0
+
             if v_ratio > 1.0:
                 status = "FAIL"
                 diag = f"有源管耐压越限！峰值 Vds/Vce={v_peak:.2f}V > 额定 {v_rated:.0f}V"
+            elif p_ratio is not None and p_ratio > 1.0:
+                status = "FAIL"
+                diag = f"有源管热功耗超限！稳态功耗 {p_avg*1000:.1f} mW > 封装估算额定 {p_rated*1000:.0f} mW ({p_ratio*100:.0f}%)"
             elif v_ratio > max_v_ratio:
                 status = "WARNING"
                 diag = f"有源管耐压裕量不足（{v_peak:.2f}V / {v_rated:.0f}V = {v_ratio*100:.0f}%）"
+            elif p_ratio is not None and p_ratio > max_p_ratio:
+                status = "WARNING"
+                diag = f"有源管功耗超出 {int(max_p_ratio*100)}% 降额（稳态 {p_avg*1000:.1f} mW / 额定 {p_rated*1000:.0f} mW）"
+            elif p_ratio is not None:
+                diag = f"有源管耐压与功耗在安全范围内（Vpk={v_peak:.2f}V, Irms={i_rms*1000:.1f}mA, P={p_avg*1000:.1f}mW）"
 
         if status in ("FAIL", "WARNING"):
             risk_pids.append(prim_id)

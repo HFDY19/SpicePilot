@@ -1275,12 +1275,17 @@ def lceda(
                 dll_override=cfg.ngspice_dll_path,
                 bin_override=cfg.ngspice_bin_path,
             )
-            if opt.get("ok") and opt.get("params_valid"):
+            if opt.get("can_auto_apply"):
                 final_net = opt["final_netlist"]
-                status_tag = "标称达标" if opt.get("nominal_passed") else f"参数合法但指标未达标 ({opt.get('infeasible_reason')})"
                 console.print(
-                    f"  [green]寻优完成 ({status_tag}):[/green] evals={opt['evaluations']} | "
+                    f"  [green]寻优完成 (标称达标):[/green] evals={opt['evaluations']} | "
                     f"loss {opt['baseline_loss']} -> {opt['final_loss']} | changes={opt['changes']}"
+                )
+            elif opt.get("ok") and opt.get("params_valid"):
+                console.print(
+                    f"  [bold yellow]寻优未达标（已拒绝自动覆盖网表）:[/bold yellow] "
+                    f"{opt.get('infeasible_reason') or opt.get('spec_failures')} "
+                    f"(最小 loss={opt.get('final_loss')})"
                 )
             else:
                 console.print(
@@ -1344,16 +1349,19 @@ def lceda(
         dll_override=cfg.ngspice_dll_path,
         bin_override=cfg.ngspice_bin_path,
     )
+    final_passed = bool(b_after["nominal"]["passed"])
     console.print(
         Panel(
-            f"[bold green]可复现仿真工程包已交付[/bold green]\n"
+            f"[bold {'green' if final_passed else 'yellow'}]可复现仿真工程包已交付（最终标称验收：{'PASS' if final_passed else 'FAIL - 未满足全部规格'}）[/bold {'green' if final_passed else 'yellow'}]\n"
             f"• 工程目录: [cyan]{Path(exp['project_dir']).resolve()}[/cyan]\n"
             f"• 压缩包:   [cyan]{Path(exp['zip_path']).resolve()}[/cyan]\n"
             f"• 包含文件: {', '.join(exp['files'])}",
             title="⑤ 可复现仿真工程与关键波形交付",
-            border_style="green",
+            border_style="green" if final_passed else "yellow",
         )
     )
+    if not final_passed:
+        raise typer.Exit(code=2)
 
 
 @app.command()

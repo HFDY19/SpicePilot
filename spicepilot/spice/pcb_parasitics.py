@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from spicepilot.spice.backend import run_spice_simulation
+from spicepilot.spice.lceda_topology import _sanitize_node
 from spicepilot.spice.metrics import extract_metrics
 from spicepilot.spice.parser import format_eng_value
 from spicepilot.spice.plotter import extract_chart_series
@@ -67,8 +68,12 @@ def inject_pcb_parasitics(
     out_low = (output_node or "").strip().lower()
 
     for idx, spec in enumerate(trace_specs, start=1):
-        net = str(spec.get("net") or "").strip().lower()
-        if not net or net in ("0", "gnd"):
+        raw_net = str(spec.get("net") or "").strip()
+        if not raw_net:
+            continue
+        san_net = _sanitize_node(raw_net).lower()
+        raw_low = raw_net.lower()
+        if san_net in ("0", "gnd", "nc") or raw_low in ("0", "gnd"):
             continue
         est = estimate_trace_parasitics(
             length_mm=float(spec.get("length_mm", 25.0)),
@@ -76,54 +81,77 @@ def inject_pcb_parasitics(
             copper_oz=float(spec.get("copper_oz", 1.0)),
             vias=int(spec.get("vias", 1)),
         )
+
+        # Match either sanitized LCEDA node name (e.g. '+5V' -> 'pos5v') or literal raw net name
+        def _collect_touching(target_net: str) -> list[tuple[int, list[str], int, bool]]:
+            found_list: list[tuple[int, list[str], int, bool]] = []
+            in_subckt = False
+            for li, line in enumerate(lines):
+                s = line.strip()
+                low = s.lower()
+                if li == 0 or not s or s.startswith("*"):
+                    continue
+                if low.startswith(".subckt"):
+                    in_subckt = True
+                    continue
+                if low.startswith(".ends"):
+                    in_subckt = False
+                    continue
+                if in_subckt or low.startswith("."):
+                    continue
+                parts = s.split()
+                if len(parts) < 3:
+                    continue
+                kind = parts[0][0].upper()
+                if kind in ("V", "I", "E", "G", "B", "R", "C", "L", "D"):
+                    pin_end = 3
+                elif kind in ("S", "M"):
+                    pin_end = 5
+                elif kind == "Q":
+                    pin_end = 4
+                elif kind == "X":
+                    pin_end = len(parts) - 1
+                else:
+                    continue
+
+                pin_slots = [pi for pi in range(1, min(pin_end, len(parts))) if parts[pi].lower() == target_net]
+                if not pin_slots:
+                    continue
+                other_pins = [parts[pi].lower() for pi in range(1, min(pin_end, len(parts))) if pi not in pin_slots]
+                is_shunt_to_gnd = kind in ("R", "C", "D") and ("0" in other_pins or "gnd" in other_pins)
+                is_load_name = parts[0].upper() in ("RLOAD", "RL", "R_LOAD", "ILOAD")
+                is_driver = (
+                    kind in ("V", "I", "S", "E", "B")
+                    or (kind == "X" and pin_slots[-1] == pin_end - 1)
+                    or (not is_shunt_to_gnd and not is_load_name and kind in ("R", "L"))
+                )
+                found_list.append((li, parts, pin_slots[0], is_driver))
+            return found_list
+
+        net = san_net
+        touching = _collect_touching(san_net)
+        if not touching and raw_low != san_net:
+            alt_touching = _collect_touching(raw_low)
+            if alt_touching:
+                net = raw_low
+                touching = alt_touching
+
+        if not touching:
+            injected_info.append(
+                {
+                    "net": san_net,
+                    "raw_net": raw_net,
+                    "post_node": None,
+                    "injected": False,
+                    "mode": "not_found",
+                    "error": f"目标网络 '{raw_net}' (归一化 '{san_net}') 在网表中未找到任何连接器件，已拒绝静默挂载悬空寄生电容。",
+                    **est,
+                }
+            )
+            continue
+
         mid_r = f"pcb_{net}_r{idx}"
         split_node = f"pcb_{net}_post{idx}"
-
-        # Collect all top-level components touching `net` with driver vs downstream load classification
-        touching: list[tuple[int, list[str], int, bool]] = []
-        in_subckt = False
-        for li, line in enumerate(lines):
-            s = line.strip()
-            low = s.lower()
-            if li == 0 or not s or s.startswith("*"):
-                continue
-            if low.startswith(".subckt"):
-                in_subckt = True
-                continue
-            if low.startswith(".ends"):
-                in_subckt = False
-                continue
-            if in_subckt or low.startswith("."):
-                continue
-            parts = s.split()
-            if len(parts) < 3:
-                continue
-            kind = parts[0][0].upper()
-            if kind in ("V", "I", "E", "G", "B"):
-                pin_end = 3
-            elif kind in ("R", "C", "L", "D"):
-                pin_end = 3
-            elif kind in ("S", "M"):
-                pin_end = 5
-            elif kind == "Q":
-                pin_end = 4
-            elif kind == "X":
-                pin_end = len(parts) - 1
-            else:
-                continue
-
-            pin_slots = [pi for pi in range(1, min(pin_end, len(parts))) if parts[pi].lower() == net]
-            if not pin_slots:
-                continue
-            other_pins = [parts[pi].lower() for pi in range(1, min(pin_end, len(parts))) if pi not in pin_slots]
-            is_shunt_to_gnd = kind in ("R", "C", "D") and ("0" in other_pins or "gnd" in other_pins)
-            is_load_name = parts[0].upper() in ("RLOAD", "RL", "R_LOAD", "ILOAD")
-            is_driver = (
-                kind in ("V", "I", "S", "E", "B")
-                or (kind == "X" and pin_slots[-1] == pin_end - 1)
-                or (not is_shunt_to_gnd and not is_load_name and kind in ("R", "L"))
-            )
-            touching.append((li, parts, pin_slots[0], is_driver))
 
         # Keep upstream driver(s) on `net`, move downstream/load branches onto `split_node`
         downstream_indices: list[int] = []
@@ -161,6 +189,7 @@ def inject_pcb_parasitics(
             injected_info.append(
                 {
                     "net": net,
+                    "raw_net": raw_net,
                     "post_node": split_node,
                     "downstream_components": moved_refs,
                     "injected": True,
@@ -169,7 +198,9 @@ def inject_pcb_parasitics(
             )
         else:
             extra_lines.append(f"C_pcb_{idx} {net} 0 {est['C_spice']}")
-            injected_info.append({"net": net, "post_node": net, "injected": True, "mode": "shunt_only", **est})
+            injected_info.append(
+                {"net": net, "raw_net": raw_net, "post_node": net, "injected": True, "mode": "shunt_only", **est}
+            )
 
     # Insert parasitic elements right before .end
     while lines and lines[-1].strip().lower() == ".end":
@@ -201,10 +232,20 @@ def compare_pre_post_layout(
     pre_chart = extract_chart_series(pre_sim, output_node=output_node, input_node=input_node)
 
     post_net, par_summary = inject_pcb_parasitics(netlist, trace_specs, output_node=output_node)
+    injected_any = any(info.get("injected") for info in par_summary)
+    if not injected_any:
+        missing_errs = [str(info.get("error") or info.get("raw_net")) for info in par_summary]
+        return {
+            "ok": False,
+            "error": "；".join(missing_errs) or "指定的 PCB 走线网络在网表中未找到，未注入寄生参数。",
+            "parasitic_summary": par_summary,
+            "post_netlist": post_net,
+        }
     # If the output_node itself was split by a PCB trace, measure the load end (post_node) of the trace!
+    out_san = _sanitize_node(output_node).lower()
     effective_post_out = output_node
     for info in par_summary:
-        if str(info.get("net", "")).lower() == output_node.strip().lower() and info.get("post_node"):
+        if info.get("injected") and str(info.get("net", "")).lower() in (output_node.strip().lower(), out_san) and info.get("post_node"):
             effective_post_out = str(info["post_node"])
             break
 

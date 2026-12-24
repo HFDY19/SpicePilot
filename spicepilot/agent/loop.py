@@ -59,10 +59,12 @@ class AgentRunResult:
     iterations: list[dict[str, Any]] = field(default_factory=list)
     trace: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    reached_max_steps: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "ok": self.ok,
+            "reached_max_steps": self.reached_max_steps,
             "provider": self.provider,
             "model": self.model,
             "goal": self.goal,
@@ -151,6 +153,7 @@ class SpicePilotAgent:
         total_tokens = 0
         final_report = ""
         error_msg: str | None = None
+        reached_max_steps = False
 
         emit(
             "start",
@@ -231,6 +234,7 @@ class SpicePilotAgent:
                     emit("tool_result", tool_entry)
             else:
                 # Reached max_steps while still calling tools -> ask for final summary
+                reached_max_steps = True
                 messages.append(
                     {
                         "role": "user",
@@ -269,7 +273,7 @@ class SpicePilotAgent:
         )
 
         result = AgentRunResult(
-            ok=error_msg is None and runtime.iterations != [],
+            ok=error_msg is None and runtime.iterations != [] and not reached_max_steps,
             provider=self.client.provider,
             model=self.client.model,
             goal=goal,
@@ -285,6 +289,7 @@ class SpicePilotAgent:
             iterations=summary["iterations"],
             trace=trace,
             error=error_msg,
+            reached_max_steps=reached_max_steps,
         )
         emit("done", result.to_dict())
         return result
